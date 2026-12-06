@@ -1,0 +1,92 @@
+[
+  {
+    "discussion_id": "2355694297",
+    "pr_number": 31438,
+    "pr_file": "builtin/credential/cert/path_login.go",
+    "created_at": "2025-09-17T14:19:34+00:00",
+    "commented_code": "conf.OcspThisUpdateMaxAge = entry.OcspThisUpdateMaxAge\n \t\t\tconf.OcspMaxRetries = entry.OcspMaxRetries\n \n-\t\t\tif len(entry.OcspCaCertificates) > 0 {\n-\t\t\t\tcerts, err := certutil.ParseCertsPEM([]byte(entry.OcspCaCertificates))\n-\t\t\t\tif err != nil {\n-\t\t\t\t\tb.Logger().Error(\"failed to parse ocsp_ca_certificates\", \"name\", name, \"error\", err)\n-\t\t\t\t\tcontinue\n-\t\t\t\t}\n-\t\t\t\tconf.ExtraCas = certs\n+\t\t\tif len(osp_ca_certs) > 0 {\n+\t\t\t\tconf.ExtraCas = osp_ca_certs\n \t\t\t}\n \t\t}\n \t}\n \n \tif !b.trustedCacheDisabled.Load() {\n-\t\tentry := &trusted{\n-\t\t\tpool:          pool,\n-\t\t\ttrusted:       trustedCerts,\n-\t\t\ttrustedNonCAs: trustedNonCAs,\n-\t\t\tocspConf:      conf,\n+\t\tif anyErrors {\n+\t\t\t// If something went wrong then we are going to set up for an\n+\t\t\t// exponential backoff on reloading the certificates.\n+\t\t\tif cache.retry == nil {\n+\t\t\t\tcache.retry = &trustedRetry{}\n+\t\t\t}\n+\n+\t\t\t// Limits are arbitrary. Max of 2^55 backoff just so that delay\n+\t\t\t// and the the jitter fits into a double. Is that silly? Yes.\n+\t\t\t// 2^55 seconds is more years than the computer will keep\n+\t\t\t// running.\n+\t\t\tif cache.retry.attempt < 55 {\n+\t\t\t\tcache.retry.attempt += 1\n+\t\t\t}\n+\n+\t\t\td := 1 << cache.retry.attempt\n+\t\t\tpct := (rand.Float64() * 2.0) - 1.0      // between -100% and +100%\n+\t\t\td += int(math.Floor(float64(d/4) * pct)) // between -25% and +25%\n+\t\t\tcache.retry.deadline = time.Now().Add(time.Duration(d) * time.Second)\n+\t\t} else {\n+\t\t\t// No problems, cache is complete, no need to retry.\n+\t\t\tcache.retry = nil\n \t\t}\n+\n+\t\tcache.trustedNonCAs = trustedNonCAs\n+\t\tcache.trusted = trustedCerts\n \t\tif certName == \"\" {\n-\t\t\tb.trustedCacheFull.Store(entry)\n+\t\t\tb.trustedCacheFull.Store(cache)\n \t\t} else {\n-\t\t\tb.trustedCache.Add(certName, entry)\n+\t\t\tb.trustedCache.Add(certName, cache)\n \t\t}\n \t}\n \treturn\n }\n \n+func (b *backend) loadTrustedCert(ctx context.Context, storage logical.Storage, name string) (*CertEntry, []*x509.Certificate, []*x509.Certificate) {\n+\tentry, err := b.Cert(ctx, storage, strings.TrimPrefix(name, trustedCertPath))\n+\tif err != nil {\n+\t\tb.Logger().Error(\"failed to load trusted cert\", \"name\", name, \"error\", err)\n+\t\treturn nil, nil, nil\n+\t}\n+\n+\tif entry == nil {\n+\t\t// This could happen when the certName was provided and the cert doesn't exist,\n+\t\t// or just if between the LIST and the GET the cert was deleted.\n+\t\treturn nil, nil, nil",
+    "repo_full_name": "hashicorp/vault",
+    "discussion_comments": [
+      {
+        "comment_id": "2355694297",
+        "repo_full_name": "hashicorp/vault",
+        "pr_number": 31438,
+        "pr_file": "builtin/credential/cert/path_login.go",
+        "discussion_id": "2355694297",
+        "commented_code": "@@ -749,33 +769,78 @@ func (b *backend) loadTrustedCerts(ctx context.Context, storage logical.Storage,\n \t\t\tconf.OcspThisUpdateMaxAge = entry.OcspThisUpdateMaxAge\n \t\t\tconf.OcspMaxRetries = entry.OcspMaxRetries\n \n-\t\t\tif len(entry.OcspCaCertificates) > 0 {\n-\t\t\t\tcerts, err := certutil.ParseCertsPEM([]byte(entry.OcspCaCertificates))\n-\t\t\t\tif err != nil {\n-\t\t\t\t\tb.Logger().Error(\"failed to parse ocsp_ca_certificates\", \"name\", name, \"error\", err)\n-\t\t\t\t\tcontinue\n-\t\t\t\t}\n-\t\t\t\tconf.ExtraCas = certs\n+\t\t\tif len(osp_ca_certs) > 0 {\n+\t\t\t\tconf.ExtraCas = osp_ca_certs\n \t\t\t}\n \t\t}\n \t}\n \n \tif !b.trustedCacheDisabled.Load() {\n-\t\tentry := &trusted{\n-\t\t\tpool:          pool,\n-\t\t\ttrusted:       trustedCerts,\n-\t\t\ttrustedNonCAs: trustedNonCAs,\n-\t\t\tocspConf:      conf,\n+\t\tif anyErrors {\n+\t\t\t// If something went wrong then we are going to set up for an\n+\t\t\t// exponential backoff on reloading the certificates.\n+\t\t\tif cache.retry == nil {\n+\t\t\t\tcache.retry = &trustedRetry{}\n+\t\t\t}\n+\n+\t\t\t// Limits are arbitrary. Max of 2^55 backoff just so that delay\n+\t\t\t// and the the jitter fits into a double. Is that silly? Yes.\n+\t\t\t// 2^55 seconds is more years than the computer will keep\n+\t\t\t// running.\n+\t\t\tif cache.retry.attempt < 55 {\n+\t\t\t\tcache.retry.attempt += 1\n+\t\t\t}\n+\n+\t\t\td := 1 << cache.retry.attempt\n+\t\t\tpct := (rand.Float64() * 2.0) - 1.0      // between -100% and +100%\n+\t\t\td += int(math.Floor(float64(d/4) * pct)) // between -25% and +25%\n+\t\t\tcache.retry.deadline = time.Now().Add(time.Duration(d) * time.Second)\n+\t\t} else {\n+\t\t\t// No problems, cache is complete, no need to retry.\n+\t\t\tcache.retry = nil\n \t\t}\n+\n+\t\tcache.trustedNonCAs = trustedNonCAs\n+\t\tcache.trusted = trustedCerts\n \t\tif certName == \"\" {\n-\t\t\tb.trustedCacheFull.Store(entry)\n+\t\t\tb.trustedCacheFull.Store(cache)\n \t\t} else {\n-\t\t\tb.trustedCache.Add(certName, entry)\n+\t\t\tb.trustedCache.Add(certName, cache)\n \t\t}\n \t}\n \treturn\n }\n \n+func (b *backend) loadTrustedCert(ctx context.Context, storage logical.Storage, name string) (*CertEntry, []*x509.Certificate, []*x509.Certificate) {\n+\tentry, err := b.Cert(ctx, storage, strings.TrimPrefix(name, trustedCertPath))\n+\tif err != nil {\n+\t\tb.Logger().Error(\"failed to load trusted cert\", \"name\", name, \"error\", err)\n+\t\treturn nil, nil, nil\n+\t}\n+\n+\tif entry == nil {\n+\t\t// This could happen when the certName was provided and the cert doesn't exist,\n+\t\t// or just if between the LIST and the GET the cert was deleted.\n+\t\treturn nil, nil, nil",
+        "comment_created_at": "2025-09-17T14:19:34+00:00",
+        "comment_author": "stevendpclark",
+        "comment_body": "Should this log now? It was previously swallowed and skipped over quietly but this will now be treated as an error which we won't have any idea why from the logs. ",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "2263984665",
+    "pr_number": 31420,
+    "pr_file": "builtin/logical/transit/path_rotate.go",
+    "created_at": "2025-08-08T21:04:31+00:00",
+    "commented_code": "Name:    name,\n \t}, b.GetRandomReader())\n \tif err != nil {\n+\t\t// the error here will be something about \"couldn't get policy\")\n+\t\tb.Logger().Error(\"failed to rotate key on user request\", \"name\", name, \"err\", err.Error())",
+    "repo_full_name": "hashicorp/vault",
+    "discussion_comments": [
+      {
+        "comment_id": "2263984665",
+        "repo_full_name": "hashicorp/vault",
+        "pr_number": 31420,
+        "pr_file": "builtin/logical/transit/path_rotate.go",
+        "discussion_id": "2263984665",
+        "commented_code": "@@ -56,9 +56,12 @@ func (b *backend) pathRotateWrite(ctx context.Context, req *logical.Request, d *\n \t\tName:    name,\n \t}, b.GetRandomReader())\n \tif err != nil {\n+\t\t// the error here will be something about \"couldn't get policy\")\n+\t\tb.Logger().Error(\"failed to rotate key on user request\", \"name\", name, \"err\", err.Error())",
+        "comment_created_at": "2025-08-08T21:04:31+00:00",
+        "comment_author": "fairclothjm",
+        "comment_body": "Should we use `error` for all these so that all new log entries are consistent in Vault?",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "2263993689",
+        "repo_full_name": "hashicorp/vault",
+        "pr_number": 31420,
+        "pr_file": "builtin/logical/transit/path_rotate.go",
+        "discussion_id": "2263984665",
+        "commented_code": "@@ -56,9 +56,12 @@ func (b *backend) pathRotateWrite(ctx context.Context, req *logical.Request, d *\n \t\tName:    name,\n \t}, b.GetRandomReader())\n \tif err != nil {\n+\t\t// the error here will be something about \"couldn't get policy\")\n+\t\tb.Logger().Error(\"failed to rotate key on user request\", \"name\", name, \"err\", err.Error())",
+        "comment_created_at": "2025-08-08T21:11:23+00:00",
+        "comment_author": "kpcraig",
+        "comment_body": "yep, changed",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "2251939996",
+    "pr_number": 31401,
+    "pr_file": "builtin/credential/ldap/path_config_rotate_root.go",
+    "created_at": "2025-08-04T16:06:17+00:00",
+    "commented_code": "func (b *backend) pathConfigRotateRootUpdate(ctx context.Context, req *logical.Request, _ *framework.FieldData) (*logical.Response, error) {\n \terr := b.rotateRootCredential(ctx, req)\n+\tif err != nil {\n+\t\t// log here instead of inside the actual rotate call because the rotation manager also logs, so this is\n+\t\t// the \"equivalent\" place for manual rotations.\n+\t\tb.Logger().Error(\"failed to rotate root credential\", \"rotationID\", req.Path, \"err\", err.Error())",
+    "repo_full_name": "hashicorp/vault",
+    "discussion_comments": [
+      {
+        "comment_id": "2251939996",
+        "repo_full_name": "hashicorp/vault",
+        "pr_number": 31401,
+        "pr_file": "builtin/credential/ldap/path_config_rotate_root.go",
+        "discussion_id": "2251939996",
+        "commented_code": "@@ -39,6 +39,14 @@ func pathConfigRotateRoot(b *backend) *framework.Path {\n \n func (b *backend) pathConfigRotateRootUpdate(ctx context.Context, req *logical.Request, _ *framework.FieldData) (*logical.Response, error) {\n \terr := b.rotateRootCredential(ctx, req)\n+\tif err != nil {\n+\t\t// log here instead of inside the actual rotate call because the rotation manager also logs, so this is\n+\t\t// the \"equivalent\" place for manual rotations.\n+\t\tb.Logger().Error(\"failed to rotate root credential\", \"rotationID\", req.Path, \"err\", err.Error())",
+        "comment_created_at": "2025-08-04T16:06:17+00:00",
+        "comment_author": "fairclothjm",
+        "comment_body": "This is leaking rotation manager implementation details. What happens if rotation manager changes the format or details of the rotation ID? Should we use `req.RotationID` instead of `req.Path`?",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "2260423327",
+        "repo_full_name": "hashicorp/vault",
+        "pr_number": 31401,
+        "pr_file": "builtin/credential/ldap/path_config_rotate_root.go",
+        "discussion_id": "2251939996",
+        "commented_code": "@@ -39,6 +39,14 @@ func pathConfigRotateRoot(b *backend) *framework.Path {\n \n func (b *backend) pathConfigRotateRootUpdate(ctx context.Context, req *logical.Request, _ *framework.FieldData) (*logical.Response, error) {\n \terr := b.rotateRootCredential(ctx, req)\n+\tif err != nil {\n+\t\t// log here instead of inside the actual rotate call because the rotation manager also logs, so this is\n+\t\t// the \"equivalent\" place for manual rotations.\n+\t\tb.Logger().Error(\"failed to rotate root credential\", \"rotationID\", req.Path, \"err\", err.Error())",
+        "comment_created_at": "2025-08-07T13:57:37+00:00",
+        "comment_author": "kpcraig",
+        "comment_body": "i originally used RotationID because i wanted the logging to be consistent across plugins, but i think that might have been a crazypants plan - I've updated this to be \"path\", since, well, it is.",
+        "pr_file_module": null
+      }
+    ]
+  }
+]

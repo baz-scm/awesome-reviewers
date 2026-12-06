@@ -1,0 +1,204 @@
+[
+  {
+    "discussion_id": "4598635499",
+    "pr_number": 54149,
+    "pr_file": "daemon/libnetwork/cnmallocator/networkallocator.go",
+    "created_at": "2026-11-17T10:59:54+00:00",
+    "commented_code": "// Deallocate frees all the general and driver specific resources\n // which were assigned to the passed network.\n func (na *cnmNetworkAllocator) Deallocate(n *api.Network) error {\n+\t// The driver step of a pending network has not succeeded, so it\n+\t// holds only its reserved pools.\n+\tif nw, ok := na.pendingNetworks[n.ID]; ok {\n+\t\tdelete(na.pendingNetworks, n.ID)\n+\t\treturn na.freePools(nw.nw, nw.pools)\n+\t}\n+\n \tlocalNet := na.getNetwork(n.ID)\n \tif localNet == nil {\n-\t\treturn fmt.Errorf(\"could not get networker state for network %s\", n.ID)\n+\t\t// The network was not allocated, so it holds no resources.",
+    "repo_full_name": "moby/moby",
+    "discussion_comments": [
+      {
+        "comment_id": "4598635499",
+        "repo_full_name": "moby/moby",
+        "pr_number": 54149,
+        "pr_file": "daemon/libnetwork/cnmallocator/networkallocator.go",
+        "discussion_id": "4598635499",
+        "commented_code": "@@ -171,9 +210,17 @@ func (na *cnmNetworkAllocator) getNetwork(id string) *network {\n // Deallocate frees all the general and driver specific resources\n // which were assigned to the passed network.\n func (na *cnmNetworkAllocator) Deallocate(n *api.Network) error {\n+\t// The driver step of a pending network has not succeeded, so it\n+\t// holds only its reserved pools.\n+\tif nw, ok := na.pendingNetworks[n.ID]; ok {\n+\t\tdelete(na.pendingNetworks, n.ID)\n+\t\treturn na.freePools(nw.nw, nw.pools)\n+\t}\n+\n \tlocalNet := na.getNetwork(n.ID)\n \tif localNet == nil {\n-\t\treturn fmt.Errorf(\"could not get networker state for network %s\", n.ID)\n+\t\t// The network was not allocated, so it holds no resources.",
+        "comment_created_at": "2026-11-17T10:59:54+00:00",
+        "comment_author": "robmry",
+        "comment_body": "This applies to every unknown network, not just ones whose Allocate failed. A double Deallocate, or a bookkeeping mismatch in swarmkit, used to be logged by the callers (`EventDeleteNetwork`, `commitAllocatedNetwork` rollback). Now it's silent, and `EventDeleteNetwork` sets `somethingWasDeallocated = true` for a call that freed nothing. That seems acceptable, but is it intended? It might be worth a debug log here, or a mention in the commit message, since it's a behaviour change beyond the pending case.\n\n<sub>Reviewed by Claude Code on behalf of @robmry.</sub>",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "4634570623",
+        "repo_full_name": "moby/moby",
+        "pr_number": 54149,
+        "pr_file": "daemon/libnetwork/cnmallocator/networkallocator.go",
+        "discussion_id": "4598635499",
+        "commented_code": "@@ -171,9 +210,17 @@ func (na *cnmNetworkAllocator) getNetwork(id string) *network {\n // Deallocate frees all the general and driver specific resources\n // which were assigned to the passed network.\n func (na *cnmNetworkAllocator) Deallocate(n *api.Network) error {\n+\t// The driver step of a pending network has not succeeded, so it\n+\t// holds only its reserved pools.\n+\tif nw, ok := na.pendingNetworks[n.ID]; ok {\n+\t\tdelete(na.pendingNetworks, n.ID)\n+\t\treturn na.freePools(nw.nw, nw.pools)\n+\t}\n+\n \tlocalNet := na.getNetwork(n.ID)\n \tif localNet == nil {\n-\t\treturn fmt.Errorf(\"could not get networker state for network %s\", n.ID)\n+\t\t// The network was not allocated, so it holds no resources.",
+        "comment_created_at": "2026-11-19T20:20:01+00:00",
+        "comment_author": "corhere",
+        "comment_body": "Yes, that's intended. A network that isn't allocated holds nothing to free, whether its `Allocate` failed or it was already deallocated. I've added a debug log there. The commit message now says this also covers a second `Deallocate`, and that `EventDeleteNetwork` then sets `somethingWasDeallocated`, which only makes the allocator retry its unallocated objects without waiting for the retry interval.\n\nAddressed with Claude Code.\n",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "4092389040",
+    "pr_number": 53723,
+    "pr_file": "daemon/libnetwork/drivers/bridge/internal/nftabler/port.go",
+    "created_at": "2026-09-24T10:10:17+00:00",
+    "commented_code": "}\n }\n \n+// setPerPortHairpinForwarding opens a container's published port to the other\n+// containers on its own network, for traffic that reached it via one of the\n+// host's addresses.\n+//\n+// The ICC rule drops traffic from another container on this network when ICC is\n+// disabled. But a published port is meant to be reachable via the host's\n+// addresses from anywhere that can route to them, and a peer on the same bridge\n+// is no exception.\n+//\n+// So, accept it ahead of the ICC rule - but only if it was DNATed, by requiring\n+// that the connection's original destination wasn't the container's own\n+// address. Without that, this rule would also open up direct access to the\n+// container's address, which is exactly what ICC is meant to prevent. (Both\n+// cases are otherwise identical by the time they get here: same input\n+// interface, same destination, same port.)\n+func (n *network) setPerPortHairpinForwarding(pbs []types.PortBinding, updater func(nftables.Obj), ipv nftables.Family) {\n+\tif n.config.ICC {\n+\t\treturn\n+\t}\n+\tchainName := chainFilterFwdIn(n.config.IfName)\n+\tfor _, pb := range pbs {\n+\t\tif pb.HostPort == 0 {\n+\t\t\tcontinue\n+\t\t}\n+\t\tupdater(nftables.Rule{\n+\t\t\tChain: chainName,\n+\t\t\tGroup: fwdInHairpinPortsRuleGroup,\n+\t\t\tRule: []string{\n+\t\t\t\tstring(ipv), \"daddr\", pb.IP.String(), pb.Proto.String(),\n+\t\t\t\t\"dport\", strconv.Itoa(int(pb.Port)),\n+\t\t\t\t\"ct original\", string(ipv), \"daddr !=\", pb.IP.String(),\n+\t\t\t\t\"counter accept\",\n+\t\t\t},\n+\t\t\tIgnoreExist: true,",
+    "repo_full_name": "moby/moby",
+    "discussion_comments": [
+      {
+        "comment_id": "4092389040",
+        "repo_full_name": "moby/moby",
+        "pr_number": 53723,
+        "pr_file": "daemon/libnetwork/drivers/bridge/internal/nftabler/port.go",
+        "discussion_id": "4092389040",
+        "commented_code": "@@ -99,6 +103,44 @@ func (n *network) setPerPortForwarding(pbs []types.PortBinding, updater func(nft\n \t}\n }\n \n+// setPerPortHairpinForwarding opens a container's published port to the other\n+// containers on its own network, for traffic that reached it via one of the\n+// host's addresses.\n+//\n+// The ICC rule drops traffic from another container on this network when ICC is\n+// disabled. But a published port is meant to be reachable via the host's\n+// addresses from anywhere that can route to them, and a peer on the same bridge\n+// is no exception.\n+//\n+// So, accept it ahead of the ICC rule - but only if it was DNATed, by requiring\n+// that the connection's original destination wasn't the container's own\n+// address. Without that, this rule would also open up direct access to the\n+// container's address, which is exactly what ICC is meant to prevent. (Both\n+// cases are otherwise identical by the time they get here: same input\n+// interface, same destination, same port.)\n+func (n *network) setPerPortHairpinForwarding(pbs []types.PortBinding, updater func(nftables.Obj), ipv nftables.Family) {\n+\tif n.config.ICC {\n+\t\treturn\n+\t}\n+\tchainName := chainFilterFwdIn(n.config.IfName)\n+\tfor _, pb := range pbs {\n+\t\tif pb.HostPort == 0 {\n+\t\t\tcontinue\n+\t\t}\n+\t\tupdater(nftables.Rule{\n+\t\t\tChain: chainName,\n+\t\t\tGroup: fwdInHairpinPortsRuleGroup,\n+\t\t\tRule: []string{\n+\t\t\t\tstring(ipv), \"daddr\", pb.IP.String(), pb.Proto.String(),\n+\t\t\t\t\"dport\", strconv.Itoa(int(pb.Port)),\n+\t\t\t\t\"ct original\", string(ipv), \"daddr !=\", pb.IP.String(),\n+\t\t\t\t\"counter accept\",\n+\t\t\t},\n+\t\t\tIgnoreExist: true,",
+        "comment_created_at": "2026-09-24T10:10:17+00:00",
+        "comment_author": "vvoland",
+        "comment_body": "iptable rule seems to also match on the ifname - should we also do the same here?",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "4096744500",
+        "repo_full_name": "moby/moby",
+        "pr_number": 53723,
+        "pr_file": "daemon/libnetwork/drivers/bridge/internal/nftabler/port.go",
+        "discussion_id": "4092389040",
+        "commented_code": "@@ -99,6 +103,44 @@ func (n *network) setPerPortForwarding(pbs []types.PortBinding, updater func(nft\n \t}\n }\n \n+// setPerPortHairpinForwarding opens a container's published port to the other\n+// containers on its own network, for traffic that reached it via one of the\n+// host's addresses.\n+//\n+// The ICC rule drops traffic from another container on this network when ICC is\n+// disabled. But a published port is meant to be reachable via the host's\n+// addresses from anywhere that can route to them, and a peer on the same bridge\n+// is no exception.\n+//\n+// So, accept it ahead of the ICC rule - but only if it was DNATed, by requiring\n+// that the connection's original destination wasn't the container's own\n+// address. Without that, this rule would also open up direct access to the\n+// container's address, which is exactly what ICC is meant to prevent. (Both\n+// cases are otherwise identical by the time they get here: same input\n+// interface, same destination, same port.)\n+func (n *network) setPerPortHairpinForwarding(pbs []types.PortBinding, updater func(nftables.Obj), ipv nftables.Family) {\n+\tif n.config.ICC {\n+\t\treturn\n+\t}\n+\tchainName := chainFilterFwdIn(n.config.IfName)\n+\tfor _, pb := range pbs {\n+\t\tif pb.HostPort == 0 {\n+\t\t\tcontinue\n+\t\t}\n+\t\tupdater(nftables.Rule{\n+\t\t\tChain: chainName,\n+\t\t\tGroup: fwdInHairpinPortsRuleGroup,\n+\t\t\tRule: []string{\n+\t\t\t\tstring(ipv), \"daddr\", pb.IP.String(), pb.Proto.String(),\n+\t\t\t\t\"dport\", strconv.Itoa(int(pb.Port)),\n+\t\t\t\t\"ct original\", string(ipv), \"daddr !=\", pb.IP.String(),\n+\t\t\t\t\"counter accept\",\n+\t\t\t},\n+\t\t\tIgnoreExist: true,",
+        "comment_created_at": "2026-09-24T17:53:29+00:00",
+        "comment_author": "corhere",
+        "comment_body": "`oifname` has no equivalent to add. `filter-forward-in__<bridge>` is only reached through the `oifname vmap` jump in `filter-FORWARD`, so every packet in that chain is already going out to that bridge. The iptables `DOCKER` chain is shared by every bridge, which is why each rule there needs its own `-o`.\r\n\r\n`iifname` is genuinely missing. The rule sits ahead of the ICC rule, so without it the rule also matches DNATed packets from outside the bridge. The rules after the ICC rule would have accepted those anyway, so nothing changes functionally, but on an icc=false network the new rule's counter would have counted every new connection through the published port, not just the hairpinned ones. It was also inconsistent with the ND rule in the second commit, which already matches `iifname`.",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "3820508592",
+    "pr_number": 53420,
+    "pr_file": "daemon/libnetwork/drivers/overlay/peerdb.go",
+    "created_at": "2026-08-20T09:59:08+00:00",
+    "commented_code": "return nil\n \t}\n \n-\tif n.secure {\n-\t\tif err := n.driver.removeEncryption(vtep); err != nil {\n-\t\t\tlog.G(context.TODO()).Warn(err)\n-\t\t}\n-\t}\n-\n \ts := n.getSubnetforIP(peerIP)\n \tif s == nil {\n \t\treturn fmt.Errorf(\"could not find the subnet %q in network %q\", peerIP.String(), n.id)\n \t}\n+\n+\t// Delete neighbor entry for the peer IP\n+\tif err := n.sbox.DeleteNeighbor(peerIP.Addr().AsSlice(), peerMac.AsSlice(), osl.WithLinkName(s.vxlanName)); err != nil {",
+    "repo_full_name": "moby/moby",
+    "discussion_comments": [
+      {
+        "comment_id": "3820508592",
+        "repo_full_name": "moby/moby",
+        "pr_number": 53420,
+        "pr_file": "daemon/libnetwork/drivers/overlay/peerdb.go",
+        "discussion_id": "3820508592",
+        "commented_code": "@@ -228,26 +243,40 @@ func (n *network) deleteNeighbor(peerIP netip.Prefix, peerMac hashable.MACAddr,\n \t\treturn nil\n \t}\n \n-\tif n.secure {\n-\t\tif err := n.driver.removeEncryption(vtep); err != nil {\n-\t\t\tlog.G(context.TODO()).Warn(err)\n-\t\t}\n-\t}\n-\n \ts := n.getSubnetforIP(peerIP)\n \tif s == nil {\n \t\treturn fmt.Errorf(\"could not find the subnet %q in network %q\", peerIP.String(), n.id)\n \t}\n+\n+\t// Delete neighbor entry for the peer IP\n+\tif err := n.sbox.DeleteNeighbor(peerIP.Addr().AsSlice(), peerMac.AsSlice(), osl.WithLinkName(s.vxlanName)); err != nil {",
+        "comment_created_at": "2026-08-20T09:59:08+00:00",
+        "comment_author": "robmry",
+        "comment_body": "`DeleteNeighbor` here can delete an entry that this call never programmed. The kernel's IP-neighbour delete looks the entry up by (dst, dev) only \u2014 the lladdr is not part of the match \u2014 so this succeeds and removes whatever entry exists for `peerIP` on the link, even one programmed by a different peerdb entry with a different MAC. (Verified in a netns; transcript in the review body. The FDB delete below is fine: for `AF_BRIDGE` the MAC *is* the lookup key.)\n\nThat undercuts the invariant asserted in the comment at line 272 \u2014 reaching the teardown doesn't imply that the matching `addNeighbor` succeeded.\n\nSeparately, changing this wrap from `%v` to `%w` changes caller behaviour. `peerDelete` does:\n\n```go\nif dbEntries > 0 && errors.As(err, &osl.NeighborSearchError{}) {\n    return nil\n}\n```\n\nWith `%v` the error chain was broken, so a not-found from this call fell through to the `dbEntries > 0` restore block. With `%w` it now takes that early return instead, and the surviving peerdb entry is never reprogrammed. The `%w` is the correct wrap \u2014 it's the interaction with that early return that I think needs a second look.\n\n<sub>Reviewed by Claude Code on behalf of @robmry.</sub>",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "3876452149",
+        "repo_full_name": "moby/moby",
+        "pr_number": 53420,
+        "pr_file": "daemon/libnetwork/drivers/overlay/peerdb.go",
+        "discussion_id": "3820508592",
+        "commented_code": "@@ -228,26 +243,40 @@ func (n *network) deleteNeighbor(peerIP netip.Prefix, peerMac hashable.MACAddr,\n \t\treturn nil\n \t}\n \n-\tif n.secure {\n-\t\tif err := n.driver.removeEncryption(vtep); err != nil {\n-\t\t\tlog.G(context.TODO()).Warn(err)\n-\t\t}\n-\t}\n-\n \ts := n.getSubnetforIP(peerIP)\n \tif s == nil {\n \t\treturn fmt.Errorf(\"could not find the subnet %q in network %q\", peerIP.String(), n.id)\n \t}\n+\n+\t// Delete neighbor entry for the peer IP\n+\tif err := n.sbox.DeleteNeighbor(peerIP.Addr().AsSlice(), peerMac.AsSlice(), osl.WithLinkName(s.vxlanName)); err != nil {",
+        "comment_created_at": "2026-08-27T22:46:26+00:00",
+        "comment_author": "corhere",
+        "comment_body": "> Separately, changing this wrap from `%v` to `%w` changes caller behaviour. `peerDelete` does:\r\n> \r\n> ```go\r\n> if dbEntries > 0 && errors.As(err, &osl.NeighborSearchError{}) {\r\n>     return nil\r\n> }\r\n> ```\r\n> \r\n> With `%v` the error chain was broken, so a not-found from this call fell through to the `dbEntries > 0` restore block. With `%w` it now takes that early return instead, and the surviving peerdb entry is never reprogrammed. The `%w` is the correct wrap \u2014 it's the interaction with that early return that I think needs a second look.\r\n\r\nConfirmed \u2014 the behaviour change is real and your reading of it is right.\r\n\r\nOne addition: after hoisting the `fdbCnt` check per your other comment, there are now two producers of that early return, not just this wrap. The guard fabricates a `NeighborSearchError` as well, so it lands on the same branch.\r\n\r\nI've convinced myself the restore wasn't doing much useful work here, though not for the reason I first thought.\r\n\r\nTo reach either early return, nothing for `peerIP` can be programmed. The first add for an IP can't fail with `EEXIST` \u2014 the kernel keys the neighbour on the IP alone, as you showed \u2014 so it failed for one of: no matching subnet, `joinSandbox` failing in `initSubnetSandbox`, or a netlink error. A second entry for the same IP then has to fail for the same reason, since there's still nothing for it to collide with.\r\n\r\nFor the first two the restore is a no-op: it calls `addNeighbor(peerIP, peer.mac, peer.vtep)` against the same network and subnet moments later, so it fails identically.\r\n\r\nThe netlink case is a real loss and I don't want to overstate the coverage. For duplicate-IP entries whose adds both hit a transient netlink error, the sibling's delete would retry the add, and it isn't any more. I'm inclined to accept that. It sits on top of a pre-existing gap \u2014 a single-entry peer in the same situation is never retried either \u2014 so the restore was patching one narrow instance of a broader hole rather than holding a line. Happy to be argued out of it; the alternative I'd consider is making the restore unconditional and idempotent (drop the early return, swallow a `Present: true` failure from `addNeighbor` the way `peerAdd` now does), which would make it mean what its comment says.",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "3820508609",
+    "pr_number": 53420,
+    "pr_file": "daemon/libnetwork/drivers/overlay/peerdb.go",
+    "created_at": "2026-08-20T09:59:08+00:00",
+    "commented_code": "return nil\n \t}\n \n-\tif n.secure {\n-\t\tif err := n.driver.removeEncryption(vtep); err != nil {\n-\t\t\tlog.G(context.TODO()).Warn(err)\n-\t\t}\n-\t}\n-\n \ts := n.getSubnetforIP(peerIP)\n \tif s == nil {\n \t\treturn fmt.Errorf(\"could not find the subnet %q in network %q\", peerIP.String(), n.id)\n \t}\n+\n+\t// Delete neighbor entry for the peer IP\n+\tif err := n.sbox.DeleteNeighbor(peerIP.Addr().AsSlice(), peerMac.AsSlice(), osl.WithLinkName(s.vxlanName)); err != nil {\n+\t\treturn fmt.Errorf(\"could not delete neighbor entry in the sandbox: %w\", err)\n+\t}\n+\n \t// Remove fdb entry to the bridge for the peer mac\n-\tif n.fdbCnt.Add(hashable.IPMACFrom(vtep, peerMac), -1) == 0 {\n-\t\tif err := n.sbox.DeleteNeighbor(vtep.AsSlice(), peerMac.AsSlice(), osl.WithLinkName(s.vxlanName), osl.WithFamily(syscall.AF_BRIDGE)); err != nil {\n+\tif v := hashable.IPMACFrom(vtep, peerMac); n.fdbCnt[v] == 0 {",
+    "repo_full_name": "moby/moby",
+    "discussion_comments": [
+      {
+        "comment_id": "3820508609",
+        "repo_full_name": "moby/moby",
+        "pr_number": 53420,
+        "pr_file": "daemon/libnetwork/drivers/overlay/peerdb.go",
+        "discussion_id": "3820508609",
+        "commented_code": "@@ -228,26 +243,40 @@ func (n *network) deleteNeighbor(peerIP netip.Prefix, peerMac hashable.MACAddr,\n \t\treturn nil\n \t}\n \n-\tif n.secure {\n-\t\tif err := n.driver.removeEncryption(vtep); err != nil {\n-\t\t\tlog.G(context.TODO()).Warn(err)\n-\t\t}\n-\t}\n-\n \ts := n.getSubnetforIP(peerIP)\n \tif s == nil {\n \t\treturn fmt.Errorf(\"could not find the subnet %q in network %q\", peerIP.String(), n.id)\n \t}\n+\n+\t// Delete neighbor entry for the peer IP\n+\tif err := n.sbox.DeleteNeighbor(peerIP.Addr().AsSlice(), peerMac.AsSlice(), osl.WithLinkName(s.vxlanName)); err != nil {\n+\t\treturn fmt.Errorf(\"could not delete neighbor entry in the sandbox: %w\", err)\n+\t}\n+\n \t// Remove fdb entry to the bridge for the peer mac\n-\tif n.fdbCnt.Add(hashable.IPMACFrom(vtep, peerMac), -1) == 0 {\n-\t\tif err := n.sbox.DeleteNeighbor(vtep.AsSlice(), peerMac.AsSlice(), osl.WithLinkName(s.vxlanName), osl.WithFamily(syscall.AF_BRIDGE)); err != nil {\n+\tif v := hashable.IPMACFrom(vtep, peerMac); n.fdbCnt[v] == 0 {",
+        "comment_created_at": "2026-08-20T09:59:08+00:00",
+        "comment_author": "robmry",
+        "comment_body": "This precondition is evaluated *after* line 252 has already mutated kernel state, so when it trips we've deleted a neighbour entry and then reported failure.\n\nConcretely, with two peerdb entries for the same `peerIP` but different MACs: entry B's `addNeighbor` failed at `AddNeighbor` with `EEXIST`, so it never incremented `fdbCnt`, and `peerAdd` swallowed that as the transient case. On `peerDelete(B)`, line 252 deletes **entry A's live neighbour entry** (the MAC isn't part of the lookup), then this branch trips and returns a `NeighborSearchError`, which `peerDelete` maps to `return nil` \u2014 skipping the restore. Entry A's neighbour entry is gone and nothing puts it back.\n\nHoisting this check above line 252 would fix both halves: a failed precondition would leave all state untouched, and the incumbent entry \u2014 which belongs to a different peerdb entry \u2014 would be left alone.\n\n`fdbCnt` does look like a sound proxy for \"a matching `addNeighbor` succeeded\", since `addNeighbor` increments it only after `AddNeighbor` succeeds and its rollback decrements it again.\n\nFor completeness, the same-MAC case works out. Because overlay derives the MAC from the IP (`GenerateMACFromIP`), two entries for one IP normally share a MAC, so this guard passes and `removeEncryption` releases entry A's reference \u2014 but then the restore immediately reprograms everything, and the new teardown ordering means there's no cleartext window. That one is churn rather than a leak. It's the differing-MAC case that loses the entry.\n\n<sub>Reviewed by Claude Code on behalf of @robmry.</sub>",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "3820508625",
+    "pr_number": 53420,
+    "pr_file": "daemon/libnetwork/drivers/overlay/peerdb.go",
+    "created_at": "2026-08-20T09:59:08+00:00",
+    "commented_code": "return nil\n \t}\n \n-\tif n.secure {\n-\t\tif err := n.driver.removeEncryption(vtep); err != nil {\n-\t\t\tlog.G(context.TODO()).Warn(err)\n-\t\t}\n-\t}\n-\n \ts := n.getSubnetforIP(peerIP)\n \tif s == nil {\n \t\treturn fmt.Errorf(\"could not find the subnet %q in network %q\", peerIP.String(), n.id)\n \t}\n+\n+\t// Delete neighbor entry for the peer IP\n+\tif err := n.sbox.DeleteNeighbor(peerIP.Addr().AsSlice(), peerMac.AsSlice(), osl.WithLinkName(s.vxlanName)); err != nil {\n+\t\treturn fmt.Errorf(\"could not delete neighbor entry in the sandbox: %w\", err)\n+\t}\n+\n \t// Remove fdb entry to the bridge for the peer mac\n-\tif n.fdbCnt.Add(hashable.IPMACFrom(vtep, peerMac), -1) == 0 {\n-\t\tif err := n.sbox.DeleteNeighbor(vtep.AsSlice(), peerMac.AsSlice(), osl.WithLinkName(s.vxlanName), osl.WithFamily(syscall.AF_BRIDGE)); err != nil {\n+\tif v := hashable.IPMACFrom(vtep, peerMac); n.fdbCnt[v] == 0 {\n+\t\terr := osl.NeighborSearchError{IP: vtep.AsSlice(), MAC: peerMac.AsSlice(), LinkName: s.vxlanName, Present: false}\n+\t\treturn fmt.Errorf(\"fdb entry was not programmed into sandbox: %w\", err)\n+\t} else if n.fdbCnt.Add(v, -1) == 0 {\n+\t\terr := n.sbox.DeleteNeighbor(vtep.AsSlice(), peerMac.AsSlice(), osl.WithLinkName(s.vxlanName), osl.WithFamily(syscall.AF_BRIDGE))\n+\t\tif err != nil && !errors.As(err, &osl.NeighborSearchError{}) {\n+\t\t\t// Deletion failed for a reason other than the entry\n+\t\t\t// being absent from the fdb.\n+\t\t\tn.fdbCnt.Add(v, 1)\n \t\t\treturn fmt.Errorf(\"could not delete fdb entry in the sandbox: %w\", err)\n \t\t}\n \t}\n \n-\t// Delete neighbor entry for the peer IP\n-\tif err := n.sbox.DeleteNeighbor(peerIP.Addr().AsSlice(), peerMac.AsSlice(), osl.WithLinkName(s.vxlanName)); err != nil {\n-\t\treturn fmt.Errorf(\"could not delete neighbor entry in the sandbox:%v\", err)\n+\t// Decrement the reference count for the encrypted tunnel last so there\n+\t// is no opportunity for VXLAN datagrams to be sent in the clear. Note\n+\t// that control flow can only reach here if we succeeded in deleting the\n+\t// neighbor entry (and fdb entry, if applicable) since the entries are\n+\t// only present in the kernel if the matching addNeighbor call we are\n+\t// reversing was successful.",
+    "repo_full_name": "moby/moby",
+    "discussion_comments": [
+      {
+        "comment_id": "3820508625",
+        "repo_full_name": "moby/moby",
+        "pr_number": 53420,
+        "pr_file": "daemon/libnetwork/drivers/overlay/peerdb.go",
+        "discussion_id": "3820508625",
+        "commented_code": "@@ -228,26 +243,40 @@ func (n *network) deleteNeighbor(peerIP netip.Prefix, peerMac hashable.MACAddr,\n \t\treturn nil\n \t}\n \n-\tif n.secure {\n-\t\tif err := n.driver.removeEncryption(vtep); err != nil {\n-\t\t\tlog.G(context.TODO()).Warn(err)\n-\t\t}\n-\t}\n-\n \ts := n.getSubnetforIP(peerIP)\n \tif s == nil {\n \t\treturn fmt.Errorf(\"could not find the subnet %q in network %q\", peerIP.String(), n.id)\n \t}\n+\n+\t// Delete neighbor entry for the peer IP\n+\tif err := n.sbox.DeleteNeighbor(peerIP.Addr().AsSlice(), peerMac.AsSlice(), osl.WithLinkName(s.vxlanName)); err != nil {\n+\t\treturn fmt.Errorf(\"could not delete neighbor entry in the sandbox: %w\", err)\n+\t}\n+\n \t// Remove fdb entry to the bridge for the peer mac\n-\tif n.fdbCnt.Add(hashable.IPMACFrom(vtep, peerMac), -1) == 0 {\n-\t\tif err := n.sbox.DeleteNeighbor(vtep.AsSlice(), peerMac.AsSlice(), osl.WithLinkName(s.vxlanName), osl.WithFamily(syscall.AF_BRIDGE)); err != nil {\n+\tif v := hashable.IPMACFrom(vtep, peerMac); n.fdbCnt[v] == 0 {\n+\t\terr := osl.NeighborSearchError{IP: vtep.AsSlice(), MAC: peerMac.AsSlice(), LinkName: s.vxlanName, Present: false}\n+\t\treturn fmt.Errorf(\"fdb entry was not programmed into sandbox: %w\", err)\n+\t} else if n.fdbCnt.Add(v, -1) == 0 {\n+\t\terr := n.sbox.DeleteNeighbor(vtep.AsSlice(), peerMac.AsSlice(), osl.WithLinkName(s.vxlanName), osl.WithFamily(syscall.AF_BRIDGE))\n+\t\tif err != nil && !errors.As(err, &osl.NeighborSearchError{}) {\n+\t\t\t// Deletion failed for a reason other than the entry\n+\t\t\t// being absent from the fdb.\n+\t\t\tn.fdbCnt.Add(v, 1)\n \t\t\treturn fmt.Errorf(\"could not delete fdb entry in the sandbox: %w\", err)\n \t\t}\n \t}\n \n-\t// Delete neighbor entry for the peer IP\n-\tif err := n.sbox.DeleteNeighbor(peerIP.Addr().AsSlice(), peerMac.AsSlice(), osl.WithLinkName(s.vxlanName)); err != nil {\n-\t\treturn fmt.Errorf(\"could not delete neighbor entry in the sandbox:%v\", err)\n+\t// Decrement the reference count for the encrypted tunnel last so there\n+\t// is no opportunity for VXLAN datagrams to be sent in the clear. Note\n+\t// that control flow can only reach here if we succeeded in deleting the\n+\t// neighbor entry (and fdb entry, if applicable) since the entries are\n+\t// only present in the kernel if the matching addNeighbor call we are\n+\t// reversing was successful.",
+        "comment_created_at": "2026-08-20T09:59:08+00:00",
+        "comment_author": "robmry",
+        "comment_body": "Worth qualifying this claim: the reference-to-entry correspondence also doesn't survive a sandbox rebuild, independently of any error path.\n\n`leaveSandbox` calls `destroySandbox`, which nils `n.sbox` and resets `sboxInit`, and `initSandbox` resets `n.fdbCnt` to an empty map \u2014 but `d.secMap` is driver-scoped and nothing releases the references held for the peers. On the next join, the peer database is replayed through `addNeighbor`, so `setupEncryption` runs again for every peer with no matching `removeEncryption`, and the counts drift upward once per leave/rejoin cycle.\n\nThat's pre-existing and in the safe direction (the tunnel stays up rather than being torn down early), so not something this PR needs to fix. But it does mean the invariant holds only within a single sandbox lifetime, which seems worth stating explicitly in a comment that future readers will lean on.\n\n<sub>Reviewed by Claude Code on behalf of @robmry.</sub>",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "3922922031",
+    "pr_number": 53420,
+    "pr_file": "daemon/libnetwork/drivers/overlay/peerdb.go",
+    "created_at": "2026-09-03T09:09:40+00:00",
+    "commented_code": "if n.secure {\n \t\tif err := n.driver.setupEncryption(vtep); err != nil {\n-\t\t\tlog.G(context.TODO()).Warn(err)\n+\t\t\treturn fmt.Errorf(\"could not setup encryption for peer %v: %w\", vtep, err)\n \t\t}\n+\t\tdefer func() {\n+\t\t\tif retErr != nil {\n+\t\t\t\tif err := n.driver.removeEncryption(vtep); err != nil {\n+\t\t\t\t\tretErr = errors.Join(retErr, fmt.Errorf(\"could not roll back encryption for peer %v: %w\", vtep, err))\n+\t\t\t\t}\n+\t\t\t}\n+\t\t}()\n \t}\n \n \t// Add neighbor entry for the peer IP\n \tif err := n.sbox.AddNeighbor(peerIP.Addr().AsSlice(), peerMac.AsSlice(), osl.WithLinkName(s.vxlanName)); err != nil {\n \t\treturn fmt.Errorf(\"could not add neighbor entry into the sandbox: %w\", err)\n \t}\n+\tdefer func() {\n+\t\tif retErr != nil {\n+\t\t\tif err := n.sbox.DeleteNeighbor(peerIP.Addr().AsSlice(), peerMac.AsSlice(), osl.WithLinkName(s.vxlanName)); err != nil {\n+\t\t\t\tretErr = errors.Join(retErr, fmt.Errorf(\"could not roll back sandbox neighbor entry for %v: %w\", peerIP, err))\n+\t\t\t}\n+\t\t}\n+\t}()\n \n \t// Add fdb entry to the bridge for the peer mac\n-\tif n.fdbCnt.Add(hashable.IPMACFrom(vtep, peerMac), 1) == 1 {\n-\t\tif err := n.sbox.AddNeighbor(vtep.AsSlice(), peerMac.AsSlice(), osl.WithLinkName(s.vxlanName), osl.WithFamily(syscall.AF_BRIDGE)); err != nil {\n+\tif v := hashable.IPMACFrom(vtep, peerMac); n.fdbCnt.Add(v, 1) == 1 {\n+\t\tif err := n.sbox.SetNeighbor(vtep.AsSlice(), peerMac.AsSlice(), osl.WithLinkName(s.vxlanName), osl.WithFamily(syscall.AF_BRIDGE)); err != nil {",
+    "repo_full_name": "moby/moby",
+    "discussion_comments": [
+      {
+        "comment_id": "3922922031",
+        "repo_full_name": "moby/moby",
+        "pr_number": 53420,
+        "pr_file": "daemon/libnetwork/drivers/overlay/peerdb.go",
+        "discussion_id": "3922922031",
+        "commented_code": "@@ -156,18 +157,33 @@ func (n *network) addNeighbor(peerIP netip.Prefix, peerMac hashable.MACAddr, vte\n \n \tif n.secure {\n \t\tif err := n.driver.setupEncryption(vtep); err != nil {\n-\t\t\tlog.G(context.TODO()).Warn(err)\n+\t\t\treturn fmt.Errorf(\"could not setup encryption for peer %v: %w\", vtep, err)\n \t\t}\n+\t\tdefer func() {\n+\t\t\tif retErr != nil {\n+\t\t\t\tif err := n.driver.removeEncryption(vtep); err != nil {\n+\t\t\t\t\tretErr = errors.Join(retErr, fmt.Errorf(\"could not roll back encryption for peer %v: %w\", vtep, err))\n+\t\t\t\t}\n+\t\t\t}\n+\t\t}()\n \t}\n \n \t// Add neighbor entry for the peer IP\n \tif err := n.sbox.AddNeighbor(peerIP.Addr().AsSlice(), peerMac.AsSlice(), osl.WithLinkName(s.vxlanName)); err != nil {\n \t\treturn fmt.Errorf(\"could not add neighbor entry into the sandbox: %w\", err)\n \t}\n+\tdefer func() {\n+\t\tif retErr != nil {\n+\t\t\tif err := n.sbox.DeleteNeighbor(peerIP.Addr().AsSlice(), peerMac.AsSlice(), osl.WithLinkName(s.vxlanName)); err != nil {\n+\t\t\t\tretErr = errors.Join(retErr, fmt.Errorf(\"could not roll back sandbox neighbor entry for %v: %w\", peerIP, err))\n+\t\t\t}\n+\t\t}\n+\t}()\n \n \t// Add fdb entry to the bridge for the peer mac\n-\tif n.fdbCnt.Add(hashable.IPMACFrom(vtep, peerMac), 1) == 1 {\n-\t\tif err := n.sbox.AddNeighbor(vtep.AsSlice(), peerMac.AsSlice(), osl.WithLinkName(s.vxlanName), osl.WithFamily(syscall.AF_BRIDGE)); err != nil {\n+\tif v := hashable.IPMACFrom(vtep, peerMac); n.fdbCnt.Add(v, 1) == 1 {\n+\t\tif err := n.sbox.SetNeighbor(vtep.AsSlice(), peerMac.AsSlice(), osl.WithLinkName(s.vxlanName), osl.WithFamily(syscall.AF_BRIDGE)); err != nil {",
+        "comment_created_at": "2026-09-03T09:09:40+00:00",
+        "comment_author": "GordonTheTurtle",
+        "comment_body": "**[SECURITY] `SetNeighbor` (NLM_F_REPLACE) silently overwrites an unexpected FDB entry instead of failing loudly**\n\nThe FDB entry write for a peer's VTEP/MAC was switched from `AddNeighbor` (netlink `NLM_F_CREATE|NLM_F_EXCL`) to `SetNeighbor` (netlink `NLM_F_CREATE|NLM_F_REPLACE`). This is the intended fix for the \"stale leftover from our own failed delete\" wedge case described in the PR, and the write is gated by `n.fdbCnt.Add(v, 1) == 1`, so under correct operation it should only ever create fresh state or replace this network's own stale entry.\n\nHowever, `NeighSet` no longer distinguishes \"created\" from \"silently replaced an entry that was already there for another reason\" \u2014 it only logs at `Debug`. If two distinct peer records ever end up sharing the same `(vtep, mac)` key (which would itself indicate a bug elsewhere, but was previously caught loudly by `NLM_F_EXCL`), traffic for that MAC would now be silently redirected to whichever VTEP programmed last, with no error surfaced.\n\nWorth double-checking whether this loss of the \"loud failure on unexpected conflict\" signal is acceptable, or whether a lower-severity (e.g. Warn-level) log distinguishing \"created\" vs \"replaced\" would be worth adding for observability, given this path used to fail hard on a `NeighborSearchError{Present: true}`.\n\n| Confidence | Score |\n| :--: | :--: |\n| \ud83d\udfe1 moderate | 70/100 |\n\n<!-- docker-agent-review -->\n",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "4028268603",
+        "repo_full_name": "moby/moby",
+        "pr_number": 53420,
+        "pr_file": "daemon/libnetwork/drivers/overlay/peerdb.go",
+        "discussion_id": "3922922031",
+        "commented_code": "@@ -156,18 +157,33 @@ func (n *network) addNeighbor(peerIP netip.Prefix, peerMac hashable.MACAddr, vte\n \n \tif n.secure {\n \t\tif err := n.driver.setupEncryption(vtep); err != nil {\n-\t\t\tlog.G(context.TODO()).Warn(err)\n+\t\t\treturn fmt.Errorf(\"could not setup encryption for peer %v: %w\", vtep, err)\n \t\t}\n+\t\tdefer func() {\n+\t\t\tif retErr != nil {\n+\t\t\t\tif err := n.driver.removeEncryption(vtep); err != nil {\n+\t\t\t\t\tretErr = errors.Join(retErr, fmt.Errorf(\"could not roll back encryption for peer %v: %w\", vtep, err))\n+\t\t\t\t}\n+\t\t\t}\n+\t\t}()\n \t}\n \n \t// Add neighbor entry for the peer IP\n \tif err := n.sbox.AddNeighbor(peerIP.Addr().AsSlice(), peerMac.AsSlice(), osl.WithLinkName(s.vxlanName)); err != nil {\n \t\treturn fmt.Errorf(\"could not add neighbor entry into the sandbox: %w\", err)\n \t}\n+\tdefer func() {\n+\t\tif retErr != nil {\n+\t\t\tif err := n.sbox.DeleteNeighbor(peerIP.Addr().AsSlice(), peerMac.AsSlice(), osl.WithLinkName(s.vxlanName)); err != nil {\n+\t\t\t\tretErr = errors.Join(retErr, fmt.Errorf(\"could not roll back sandbox neighbor entry for %v: %w\", peerIP, err))\n+\t\t\t}\n+\t\t}\n+\t}()\n \n \t// Add fdb entry to the bridge for the peer mac\n-\tif n.fdbCnt.Add(hashable.IPMACFrom(vtep, peerMac), 1) == 1 {\n-\t\tif err := n.sbox.AddNeighbor(vtep.AsSlice(), peerMac.AsSlice(), osl.WithLinkName(s.vxlanName), osl.WithFamily(syscall.AF_BRIDGE)); err != nil {\n+\tif v := hashable.IPMACFrom(vtep, peerMac); n.fdbCnt.Add(v, 1) == 1 {\n+\t\tif err := n.sbox.SetNeighbor(vtep.AsSlice(), peerMac.AsSlice(), osl.WithLinkName(s.vxlanName), osl.WithFamily(syscall.AF_BRIDGE)); err != nil {",
+        "comment_created_at": "2026-09-16T16:20:17+00:00",
+        "comment_author": "corhere",
+        "comment_body": "Yes, this is acceptable. See also https://github.com/moby/moby/pull/53663",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "3831085243",
+    "pr_number": 53385,
+    "pr_file": "daemon/libnetwork/drivers/bridge/bridge_linux.go",
+    "created_at": "2026-08-21T14:32:45+00:00",
+    "commented_code": "var udpPorts []types.PortBinding\n \tfor _, pb := range ep.portMapping {\n \t\tif pb.Proto == types.UDP {\n+\t\t\t// NAT'd bindings: the conntrack entry's orig-dst-port is the\n+\t\t\t// published host port. Routed bindings (no NAT) are covered by\n+\t\t\t// the IP-keyed flush above \u2014 their flows are never DNAT'd, so\n+\t\t\t// a port-keyed flush is not needed for them.\n+\t\t\tif !pb.NAT.IsValid() {\n+\t\t\t\tcontinue\n+\t\t\t}",
+    "repo_full_name": "moby/moby",
+    "discussion_comments": [
+      {
+        "comment_id": "3831085243",
+        "repo_full_name": "moby/moby",
+        "pr_number": 53385,
+        "pr_file": "daemon/libnetwork/drivers/bridge/bridge_linux.go",
+        "discussion_id": "3831085243",
+        "commented_code": "@@ -1691,6 +1691,13 @@ func clearConntrackEntries(nlh nlwrap.Handle, ep *bridgeEndpoint) {\n \tvar udpPorts []types.PortBinding\n \tfor _, pb := range ep.portMapping {\n \t\tif pb.Proto == types.UDP {\n+\t\t\t// NAT'd bindings: the conntrack entry's orig-dst-port is the\n+\t\t\t// published host port. Routed bindings (no NAT) are covered by\n+\t\t\t// the IP-keyed flush above \u2014 their flows are never DNAT'd, so\n+\t\t\t// a port-keyed flush is not needed for them.\n+\t\t\tif !pb.NAT.IsValid() {\n+\t\t\t\tcontinue\n+\t\t\t}",
+        "comment_created_at": "2026-08-21T14:32:45+00:00",
+        "comment_author": "corhere",
+        "comment_body": "```suggestion\r\n\t\t// NAT'd bindings: the conntrack entry's orig-dst-port is the\r\n\t\t// published host port. Routed bindings (no NAT) are covered by\r\n\t\t// the IP-keyed flush above \u2014 their flows are never DNAT'd, so\r\n\t\t// a port-keyed flush is not needed for them.\r\n\t\tif pb.Proto == types.UDP && pb.NAT.IsValid() {\r\n```",
+        "pr_file_module": null
+      }
+    ]
+  }
+]

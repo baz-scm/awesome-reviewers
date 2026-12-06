@@ -1,0 +1,258 @@
+[
+  {
+    "discussion_id": "3785142620",
+    "pr_number": 53377,
+    "pr_file": "daemon/checkpoint.go",
+    "created_at": "2026-08-14T15:34:51+00:00",
+    "commented_code": "return checkpointAbsDir, err2\n }\n \n+// getCheckpointRoot resolves the checkpoint root used by CheckpointList.\n+func getCheckpointRoot(checkDir, ctrName, ctrCheckpointDir string) (string, error) {\n+\tcheckpointDir := checkpointRoot(checkDir, ctrCheckpointDir)\n+\t// The API intentionally supports caller-selected checkpoint roots.\n+\t//\n+\t// codeql[go/path-injection]\n+\tstat, err := os.Stat(checkpointDir)\n+\tif err != nil {\n+\t\treturn checkpointDir, fmt.Errorf(\"checkpoint directory %q does not exist for container %s\", checkpointDir, ctrName)",
+    "repo_full_name": "moby/moby",
+    "discussion_comments": [
+      {
+        "comment_id": "3785142620",
+        "repo_full_name": "moby/moby",
+        "pr_number": 53377,
+        "pr_file": "daemon/checkpoint.go",
+        "discussion_id": "3785142620",
+        "commented_code": "@@ -52,8 +84,28 @@ func getCheckpointDir(checkDir, checkpointID, ctrName, ctrID, ctrCheckpointDir s\n \treturn checkpointAbsDir, err2\n }\n \n+// getCheckpointRoot resolves the checkpoint root used by CheckpointList.\n+func getCheckpointRoot(checkDir, ctrName, ctrCheckpointDir string) (string, error) {\n+\tcheckpointDir := checkpointRoot(checkDir, ctrCheckpointDir)\n+\t// The API intentionally supports caller-selected checkpoint roots.\n+\t//\n+\t// codeql[go/path-injection]\n+\tstat, err := os.Stat(checkpointDir)\n+\tif err != nil {\n+\t\treturn checkpointDir, fmt.Errorf(\"checkpoint directory %q does not exist for container %s\", checkpointDir, ctrName)",
+        "comment_created_at": "2026-08-14T15:34:51+00:00",
+        "comment_author": "GordonTheTurtle",
+        "comment_body": "**[MEDIUM] `getCheckpointRoot` swallows the real `os.Stat` error and omits `errdefs` type wrapper**\n\nTwo related issues on this error path:\n\n1. **Misleading message & lost cause**: `os.Stat` can fail for reasons other than `ENOENT` \u2014 e.g. `EPERM`, `ENOTDIR`, or a broken symlink. The current message unconditionally says \"does not exist\", which is factually wrong for permission errors or broken symlinks. The underlying OS error is also discarded entirely (no `%w`), destroying diagnostic information for operators.\n\n2. **Wrong HTTP status code**: A plain `fmt.Errorf` without an `errdefs` wrapper maps to HTTP 500 in moby's router. The appropriate type here is `errdefs.NotFound` (\u2192 404), consistent with how other \"missing resource\" paths are handled in the daemon.\n\nSuggested fix:\n```go\nif err != nil {\n    if errors.Is(err, fs.ErrNotExist) {\n        return checkpointDir, errdefs.NotFound(fmt.Errorf(\"checkpoint directory %q does not exist for container %s\", checkpointDir, ctrName))\n    }\n    return checkpointDir, fmt.Errorf(\"checkpoint directory %q: %w\", checkpointDir, err)\n}\n```\n\n| Confidence | Score |\n| :--: | :--: |\n| \ud83d\udfe2 strong | 100/100 |\n\n<!-- docker-agent-review -->\n",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "3785142627",
+    "pr_number": 53377,
+    "pr_file": "daemon/checkpoint.go",
+    "created_at": "2026-08-14T15:34:52+00:00",
+    "commented_code": "return checkpointAbsDir, err2\n }\n \n+// getCheckpointRoot resolves the checkpoint root used by CheckpointList.\n+func getCheckpointRoot(checkDir, ctrName, ctrCheckpointDir string) (string, error) {\n+\tcheckpointDir := checkpointRoot(checkDir, ctrCheckpointDir)\n+\t// The API intentionally supports caller-selected checkpoint roots.\n+\t//\n+\t// codeql[go/path-injection]\n+\tstat, err := os.Stat(checkpointDir)\n+\tif err != nil {\n+\t\treturn checkpointDir, fmt.Errorf(\"checkpoint directory %q does not exist for container %s\", checkpointDir, ctrName)\n+\t}\n+\tif !stat.IsDir() {\n+\t\treturn checkpointDir, fmt.Errorf(\"%s exists and is not a directory\", checkpointDir)",
+    "repo_full_name": "moby/moby",
+    "discussion_comments": [
+      {
+        "comment_id": "3785142627",
+        "repo_full_name": "moby/moby",
+        "pr_number": 53377,
+        "pr_file": "daemon/checkpoint.go",
+        "discussion_id": "3785142627",
+        "commented_code": "@@ -52,8 +84,28 @@ func getCheckpointDir(checkDir, checkpointID, ctrName, ctrID, ctrCheckpointDir s\n \treturn checkpointAbsDir, err2\n }\n \n+// getCheckpointRoot resolves the checkpoint root used by CheckpointList.\n+func getCheckpointRoot(checkDir, ctrName, ctrCheckpointDir string) (string, error) {\n+\tcheckpointDir := checkpointRoot(checkDir, ctrCheckpointDir)\n+\t// The API intentionally supports caller-selected checkpoint roots.\n+\t//\n+\t// codeql[go/path-injection]\n+\tstat, err := os.Stat(checkpointDir)\n+\tif err != nil {\n+\t\treturn checkpointDir, fmt.Errorf(\"checkpoint directory %q does not exist for container %s\", checkpointDir, ctrName)\n+\t}\n+\tif !stat.IsDir() {\n+\t\treturn checkpointDir, fmt.Errorf(\"%s exists and is not a directory\", checkpointDir)",
+        "comment_created_at": "2026-08-14T15:34:52+00:00",
+        "comment_author": "GordonTheTurtle",
+        "comment_body": "**[MEDIUM] `getCheckpointRoot` returns an untyped error for the not-a-directory case, causing HTTP 500**\n\nThis `fmt.Errorf` has no `errdefs` wrapper. Since the checkpoint path is caller-controlled and effectively an invalid-parameter condition, the appropriate type is `errdefs.InvalidParameter` (\u2192 400), not an opaque HTTP 500.\n\nSuggested fix:\n```go\nif !stat.IsDir() {\n    return checkpointDir, errdefs.InvalidParameter(fmt.Errorf(\"%s exists and is not a directory\", checkpointDir))\n}\n```\n\n| Confidence | Score |\n| :--: | :--: |\n| \ud83d\udfe2 strong | 100/100 |\n\n<!-- docker-agent-review -->\n",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "3785482425",
+    "pr_number": 53377,
+    "pr_file": "daemon/checkpoint.go",
+    "created_at": "2026-08-14T16:22:08+00:00",
+    "commented_code": "return checkpointAbsDir, err2\n }\n \n+// getCheckpointRoot resolves the checkpoint root used by CheckpointList.\n+func getCheckpointRoot(checkDir, ctrName, ctrCheckpointDir string) (string, error) {\n+\tcheckpointDir := checkpointRoot(checkDir, ctrCheckpointDir)\n+\t// The API intentionally supports caller-selected checkpoint roots.\n+\tstat, err := os.Stat(checkpointDir)\n+\tif err != nil {\n+\t\tif checkDir != \"\" && errors.Is(err, os.ErrNotExist) {\n+\t\t\treturn checkpointDir, errdefs.NotFound(fmt.Errorf(\"checkpoint directory %q does not exist for container %s: %w\", checkpointDir, ctrName, err))\n+\t\t}\n+\t\treturn checkpointDir, fmt.Errorf(\"failed to stat checkpoint directory %q for container %s: %w\", checkpointDir, ctrName, err)",
+    "repo_full_name": "moby/moby",
+    "discussion_comments": [
+      {
+        "comment_id": "3785482425",
+        "repo_full_name": "moby/moby",
+        "pr_number": 53377,
+        "pr_file": "daemon/checkpoint.go",
+        "discussion_id": "3785482425",
+        "commented_code": "@@ -52,8 +58,32 @@ func getCheckpointDir(checkDir, checkpointID, ctrName, ctrID, ctrCheckpointDir s\n \treturn checkpointAbsDir, err2\n }\n \n+// getCheckpointRoot resolves the checkpoint root used by CheckpointList.\n+func getCheckpointRoot(checkDir, ctrName, ctrCheckpointDir string) (string, error) {\n+\tcheckpointDir := checkpointRoot(checkDir, ctrCheckpointDir)\n+\t// The API intentionally supports caller-selected checkpoint roots.\n+\tstat, err := os.Stat(checkpointDir)\n+\tif err != nil {\n+\t\tif checkDir != \"\" && errors.Is(err, os.ErrNotExist) {\n+\t\t\treturn checkpointDir, errdefs.NotFound(fmt.Errorf(\"checkpoint directory %q does not exist for container %s: %w\", checkpointDir, ctrName, err))\n+\t\t}\n+\t\treturn checkpointDir, fmt.Errorf(\"failed to stat checkpoint directory %q for container %s: %w\", checkpointDir, ctrName, err)",
+        "comment_created_at": "2026-08-14T16:22:08+00:00",
+        "comment_author": "GordonTheTurtle",
+        "comment_body": "**[MEDIUM] `CheckpointList` returns HTTP 500 when the default checkpoint directory does not exist**\n\n`getCheckpointRoot` only uses `errdefs.NotFound` when the caller passes an explicit `checkDir`. When `checkDir == \"\"` (the common default path) and the directory is absent \u2014 which is always the case for freshly-created containers that have never been checkpointed \u2014 the function falls through to a plain `fmt.Errorf`:\n\n```go\n// checkDir == \"\" AND directory absent \u2192 this branch is taken\nreturn checkpointDir, fmt.Errorf(\"failed to stat checkpoint directory %q for container %s: %w\", checkpointDir, ctrName, err)\n```\n\nBecause this error carries no `errdefs` type, the moby API error mapper cannot classify it and returns **HTTP 500 Internal Server Error** to the client.\n\n**Before this PR:** `CheckpointList` called `os.MkdirAll` on the resolved path, transparently creating the directory on first use and returning an empty list (HTTP 200). That lazy-create behaviour is now gone.\n\n**Impact:** Any client (CLI, SDK, CI tooling) that calls `GET /containers/{id}/checkpoints` on a container that has not yet been checkpointed will suddenly receive a 500 instead of an empty list.\n\n**Suggested fix:** replace the untyped error with `errdefs.NotFound` (or treat a missing default dir as a non-error and return an empty list):\n\n```go\nif err != nil {\n    if errors.Is(err, os.ErrNotExist) {\n        if checkDir != \"\" {\n            return checkpointDir, errdefs.NotFound(fmt.Errorf(\"checkpoint directory %q does not exist for container %s: %w\", checkpointDir, ctrName, err))\n        }\n        // Default dir absent \u2192 no checkpoints yet; caller returns empty list\n        return checkpointDir, errdefs.NotFound(fmt.Errorf(\"checkpoint directory for container %s does not exist: %w\", ctrName, err))\n    }\n    return checkpointDir, fmt.Errorf(\"failed to stat checkpoint directory %q for container %s: %w\", checkpointDir, ctrName, err)\n}\n```\n\n| Confidence | Score |\n| :--: | :--: |\n| \ud83d\udfe2 strong | 100/100 |\n\n<!-- docker-agent-review -->\n",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "3723975555",
+    "pr_number": 51973,
+    "pr_file": "daemon/network.go",
+    "created_at": "2026-08-05T20:58:48+00:00",
+    "commented_code": "// Forbidden denotes the type of this error\n func (pnr PredefinedNetworkError) Forbidden() {}\n \n+// ReservedNetworkError is returned when user tries to create a network with a reserved name.\n+type ReservedNetworkError string\n+\n+func (rnr ReservedNetworkError) Error() string {\n+\treturn fmt.Sprintf(\"network name %q is reserved and cannot be created\", string(rnr))\n+}\n+\n+// Forbidden denotes the type of this error\n+func (rnr ReservedNetworkError) Forbidden() {}",
+    "repo_full_name": "moby/moby",
+    "discussion_comments": [
+      {
+        "comment_id": "3723975555",
+        "repo_full_name": "moby/moby",
+        "pr_number": 51973,
+        "pr_file": "daemon/network.go",
+        "discussion_id": "3723975555",
+        "commented_code": "@@ -52,6 +52,16 @@ func (pnr PredefinedNetworkError) Error() string {\n // Forbidden denotes the type of this error\n func (pnr PredefinedNetworkError) Forbidden() {}\n \n+// ReservedNetworkError is returned when user tries to create a network with a reserved name.\n+type ReservedNetworkError string\n+\n+func (rnr ReservedNetworkError) Error() string {\n+\treturn fmt.Sprintf(\"network name %q is reserved and cannot be created\", string(rnr))\n+}\n+\n+// Forbidden denotes the type of this error\n+func (rnr ReservedNetworkError) Forbidden() {}",
+        "comment_created_at": "2026-08-05T20:58:48+00:00",
+        "comment_author": "thaJeztah",
+        "comment_body": "Maybe as a follow-up, but we should look at these `Forbidden()` errors, because they convert to a `403` status, which seems incorrect (probably should be an `InvalidParameter()` (producing a `400`)",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "3724022859",
+    "pr_number": 51973,
+    "pr_file": "daemon/network.go",
+    "created_at": "2026-08-05T21:05:17+00:00",
+    "commented_code": "return nil, PredefinedNetworkError(create.Name)\n \t}\n \n+\tif network.IsReserved(create.Name) {\n+\t\treturn nil, ReservedNetworkError(create.Name)\n+\t}",
+    "repo_full_name": "moby/moby",
+    "discussion_comments": [
+      {
+        "comment_id": "3724022859",
+        "repo_full_name": "moby/moby",
+        "pr_number": 51973,
+        "pr_file": "daemon/network.go",
+        "discussion_id": "3724022859",
+        "commented_code": "@@ -302,6 +312,10 @@ func (daemon *Daemon) createNetwork(ctx context.Context, cfg *config.Config, cre\n \t\treturn nil, PredefinedNetworkError(create.Name)\n \t}\n \n+\tif network.IsReserved(create.Name) {\n+\t\treturn nil, ReservedNetworkError(create.Name)\n+\t}",
+        "comment_created_at": "2026-08-05T21:05:17+00:00",
+        "comment_author": "thaJeztah",
+        "comment_body": "Also look like this is the only place the helper is used; I'm trying to get rid of (libnetwork) errors that seem \"special\" but are not asserted anywhere, so we could just produce an error here;\n\n\n```go\nif network.IsReserved(create.Name) {\n\treturn errdefs.InvalidParameter(fmt.Errorf(\"network name %q is reserved and cannot be created\", string(rnr))\n}\n```\n\n\nOr if we want to (for now) keep \"forbidden\";\n\n```go\nif network.IsReserved(create.Name) {\n\treturn errdefs.Forbidden(fmt.Errorf(\"network name %q is reserved and cannot be created\", string(rnr))\n}\n```\n\n\n",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "3505220720",
+    "pr_number": 52967,
+    "pr_file": "daemon/checkpoint.go",
+    "created_at": "2026-07-01T10:48:31+00:00",
+    "commented_code": "validCheckpointNamePattern = names.RestrictedNamePattern\n )\n \n+// validateCheckpointID returns an error if id is not a plain checkpoint name.\n+// A checkpoint ID is joined onto the checkpoint directory to build a filesystem\n+// path, so it must not be able to traverse outside of it.\n+func validateCheckpointID(id string) error {\n+\tif !validCheckpointNamePattern.MatchString(id) {\n+\t\treturn fmt.Errorf(\"Invalid checkpoint ID (%s), only %s are allowed\", id, validCheckpointNameChars)",
+    "repo_full_name": "moby/moby",
+    "discussion_comments": [
+      {
+        "comment_id": "3505220720",
+        "repo_full_name": "moby/moby",
+        "pr_number": 52967,
+        "pr_file": "daemon/checkpoint.go",
+        "discussion_id": "3505220720",
+        "commented_code": "@@ -17,6 +17,16 @@ var (\n \tvalidCheckpointNamePattern = names.RestrictedNamePattern\n )\n \n+// validateCheckpointID returns an error if id is not a plain checkpoint name.\n+// A checkpoint ID is joined onto the checkpoint directory to build a filesystem\n+// path, so it must not be able to traverse outside of it.\n+func validateCheckpointID(id string) error {\n+\tif !validCheckpointNamePattern.MatchString(id) {\n+\t\treturn fmt.Errorf(\"Invalid checkpoint ID (%s), only %s are allowed\", id, validCheckpointNameChars)",
+        "comment_created_at": "2026-07-01T10:48:31+00:00",
+        "comment_author": "thaJeztah",
+        "comment_body": "- If we're adding a function, the function's name already clarifies what we're validating, so we can drop the package-level `validCheckpointNameChars` and `validCheckpointNamePattern` aliases\n- Looks like the error-message is capitalised; we can probably fix that as part of this change as well\n- For places where we validate, we don't accept empty strings; while the regex covers this, we may add a custom message, because `Invalid checkpoint ID (), only [a-zA-Z0-9][a-zA-Z0-9_.-] are allowed` may be confusing.\n- We should also take the opportunity to return a proper errdefs type error, so that the API doesn't produce a 500 (internal server error), but a 400 (invalid argument);\n\nSomething like;\n\n```go\nfunc validateCheckpointID(id string) error {\n\tid = strings.TrimSpace(id)\n\tif id == \"\" {\n\t\treturn errdefs.InvalidParameter(errors.New(\"invalid checkpoint ID: value is empty\"))\n\t}\n\n\tif !names.RestrictedNamePattern.MatchString(id) {\n\t\treturn errdefs.InvalidParameter(fmt.Errorf(\"invalid checkpoint ID (%s): only %s are allowed\", id, names.RestrictedNameChars))\n\t}\n\treturn nil\n}\n```\n\n\n\n",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "3534026656",
+        "repo_full_name": "moby/moby",
+        "pr_number": 52967,
+        "pr_file": "daemon/checkpoint.go",
+        "discussion_id": "3505220720",
+        "commented_code": "@@ -17,6 +17,16 @@ var (\n \tvalidCheckpointNamePattern = names.RestrictedNamePattern\n )\n \n+// validateCheckpointID returns an error if id is not a plain checkpoint name.\n+// A checkpoint ID is joined onto the checkpoint directory to build a filesystem\n+// path, so it must not be able to traverse outside of it.\n+func validateCheckpointID(id string) error {\n+\tif !validCheckpointNamePattern.MatchString(id) {\n+\t\treturn fmt.Errorf(\"Invalid checkpoint ID (%s), only %s are allowed\", id, validCheckpointNameChars)",
+        "comment_created_at": "2026-07-07T06:10:04+00:00",
+        "comment_author": "SABITHSAHEB",
+        "comment_body": "Done, took your version as-is: aliases dropped, message lowercased, empty ID gets its own message, and it returns errdefs.InvalidParameter now. Also updated the test to check the error is the invalid-parameter type.",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "3428193633",
+    "pr_number": 52891,
+    "pr_file": "daemon/containerd/image_attestations.go",
+    "created_at": "2026-06-17T12:45:44+00:00",
+    "commented_code": "if opts.IncludeStatement {\n \t\t\tdata, err := content.ReadBlob(ctx, i.content, layer)\n \t\t\tif err != nil {\n-\t\t\t\treturn nil, err\n+\t\t\t\t// not-found surfaces as cerrdefs ErrNotFound or as a gRPC\n+\t\t\t\t// NotFound status depending on the content provider; check both.\n+\t\t\t\tif cerrdefs.IsNotFound(err) || status.Code(err) == codes.NotFound {",
+    "repo_full_name": "moby/moby",
+    "discussion_comments": [
+      {
+        "comment_id": "3428193633",
+        "repo_full_name": "moby/moby",
+        "pr_number": 52891,
+        "pr_file": "daemon/containerd/image_attestations.go",
+        "discussion_id": "3428193633",
+        "commented_code": "@@ -110,7 +113,12 @@ func (i *ImageService) ImageAttestations(ctx context.Context, refOrID string, op\n \t\tif opts.IncludeStatement {\n \t\t\tdata, err := content.ReadBlob(ctx, i.content, layer)\n \t\t\tif err != nil {\n-\t\t\t\treturn nil, err\n+\t\t\t\t// not-found surfaces as cerrdefs ErrNotFound or as a gRPC\n+\t\t\t\t// NotFound status depending on the content provider; check both.\n+\t\t\t\tif cerrdefs.IsNotFound(err) || status.Code(err) == codes.NotFound {",
+        "comment_created_at": "2026-06-17T12:45:44+00:00",
+        "comment_author": "vvoland",
+        "comment_body": "Lets keep `cerrdefs.IsNotFound` only. The gRPC error should be handled by https://github.com/containerd/containerd/pull/13585",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "3828449749",
+    "pr_number": 53282,
+    "pr_file": "daemon/daemon_linux.go",
+    "created_at": "2026-08-21T07:57:44+00:00",
+    "commented_code": "}\n \n func (daemon *Daemon) cleanupMountsByID(id string) error {\n-\tlog.G(context.TODO()).Debugf(\"Cleaning up old mountid %s: start.\", id)\n+\tlog.G(context.TODO()).WithField(\"mountid\", id).Debug(\"cleaning up old mount start\")\n \tf, err := os.Open(\"/proc/self/mountinfo\")\n \tif err != nil {\n \t\treturn err\n \t}\n \tdefer f.Close()\n \n-\treturn daemon.cleanupMountsFromReaderByID(f, id, mount.Unmount)\n+\tif err := daemon.cleanupMountsFromReaderByID(f, id, mount.Unmount); err != nil {\n+\t\treturn err\n+\t}\n+\tlog.G(context.TODO()).WithField(\"mountid\", id).Debug(\"cleaning up old mount done\")\n+\treturn nil\n }\n \n func (daemon *Daemon) cleanupMountsFromReaderByID(reader io.Reader, id string, unmount func(target string) error) error {\n \tif daemon.root == \"\" {\n \t\treturn nil\n \t}\n-\tvar errs []string\n+\n+\troot := filepath.Clean(daemon.root)\n+\tif !filepath.IsAbs(root) {\n+\t\treturn fmt.Errorf(\"cannot clean up mounts with non-absolute daemon root %q\", daemon.root)\n+\t}\n+\tif root == \"/\" {\n+\t\treturn errors.New(\"cannot clean up mounts with daemon root set to /\")\n+\t}\n \n \tregexps := getCleanPatterns(id)\n-\tsc := bufio.NewScanner(reader)\n-\tfor sc.Scan() {\n-\t\tif fields := strings.Fields(sc.Text()); len(fields) > 4 {\n-\t\t\tif mnt := fields[4]; strings.HasPrefix(mnt, daemon.root) {\n-\t\t\t\tfor _, p := range regexps {\n-\t\t\t\t\tif p.MatchString(mnt) {\n-\t\t\t\t\t\tif err := unmount(mnt); err != nil {\n-\t\t\t\t\t\t\tlog.G(context.TODO()).Error(err)\n-\t\t\t\t\t\t\terrs = append(errs, err.Error())\n-\t\t\t\t\t\t}\n-\t\t\t\t\t}\n-\t\t\t\t}\n+\tmounts, err := mountinfo.GetMountsFromReader(reader, func(m *mountinfo.Info) (skip, stop bool) {\n+\t\t// Mountinfo paths have no trailing slash. Append one to both paths to avoid\n+\t\t// matching sibling paths that merely share the daemon-root prefix.\n+\t\tif !strings.HasPrefix(m.Mountpoint+\"/\", root+\"/\") {\n+\t\t\treturn true, false\n+\t\t}\n+\t\tfor _, p := range regexps {\n+\t\t\tif p.MatchString(m.Mountpoint) {\n+\t\t\t\treturn false, false\n \t\t\t}\n \t\t}\n+\t\treturn true, false\n+\t})\n+\tif err != nil {\n+\t\treturn err\n \t}\n \n-\tif err := sc.Err(); err != nil {\n-\t\treturn err\n+\tvar errs []error\n+\tfor _, m := range mounts {\n+\t\tif err := unmount(m.Mountpoint); err != nil {\n+\t\t\tlog.G(context.TODO()).WithFields(log.Fields{\n+\t\t\t\t\"mountpoint\": m.Mountpoint,\n+\t\t\t\t\"error\":      err,\n+\t\t\t}).Error(\"error unmounting mountpoint\")",
+    "repo_full_name": "moby/moby",
+    "discussion_comments": [
+      {
+        "comment_id": "3828449749",
+        "repo_full_name": "moby/moby",
+        "pr_number": 53282,
+        "pr_file": "daemon/daemon_linux.go",
+        "discussion_id": "3828449749",
+        "commented_code": "@@ -32,48 +32,66 @@ func getPluginExecRoot(_ *config.Config) string {\n }\n \n func (daemon *Daemon) cleanupMountsByID(id string) error {\n-\tlog.G(context.TODO()).Debugf(\"Cleaning up old mountid %s: start.\", id)\n+\tlog.G(context.TODO()).WithField(\"mountid\", id).Debug(\"cleaning up old mount start\")\n \tf, err := os.Open(\"/proc/self/mountinfo\")\n \tif err != nil {\n \t\treturn err\n \t}\n \tdefer f.Close()\n \n-\treturn daemon.cleanupMountsFromReaderByID(f, id, mount.Unmount)\n+\tif err := daemon.cleanupMountsFromReaderByID(f, id, mount.Unmount); err != nil {\n+\t\treturn err\n+\t}\n+\tlog.G(context.TODO()).WithField(\"mountid\", id).Debug(\"cleaning up old mount done\")\n+\treturn nil\n }\n \n func (daemon *Daemon) cleanupMountsFromReaderByID(reader io.Reader, id string, unmount func(target string) error) error {\n \tif daemon.root == \"\" {\n \t\treturn nil\n \t}\n-\tvar errs []string\n+\n+\troot := filepath.Clean(daemon.root)\n+\tif !filepath.IsAbs(root) {\n+\t\treturn fmt.Errorf(\"cannot clean up mounts with non-absolute daemon root %q\", daemon.root)\n+\t}\n+\tif root == \"/\" {\n+\t\treturn errors.New(\"cannot clean up mounts with daemon root set to /\")\n+\t}\n \n \tregexps := getCleanPatterns(id)\n-\tsc := bufio.NewScanner(reader)\n-\tfor sc.Scan() {\n-\t\tif fields := strings.Fields(sc.Text()); len(fields) > 4 {\n-\t\t\tif mnt := fields[4]; strings.HasPrefix(mnt, daemon.root) {\n-\t\t\t\tfor _, p := range regexps {\n-\t\t\t\t\tif p.MatchString(mnt) {\n-\t\t\t\t\t\tif err := unmount(mnt); err != nil {\n-\t\t\t\t\t\t\tlog.G(context.TODO()).Error(err)\n-\t\t\t\t\t\t\terrs = append(errs, err.Error())\n-\t\t\t\t\t\t}\n-\t\t\t\t\t}\n-\t\t\t\t}\n+\tmounts, err := mountinfo.GetMountsFromReader(reader, func(m *mountinfo.Info) (skip, stop bool) {\n+\t\t// Mountinfo paths have no trailing slash. Append one to both paths to avoid\n+\t\t// matching sibling paths that merely share the daemon-root prefix.\n+\t\tif !strings.HasPrefix(m.Mountpoint+\"/\", root+\"/\") {\n+\t\t\treturn true, false\n+\t\t}\n+\t\tfor _, p := range regexps {\n+\t\t\tif p.MatchString(m.Mountpoint) {\n+\t\t\t\treturn false, false\n \t\t\t}\n \t\t}\n+\t\treturn true, false\n+\t})\n+\tif err != nil {\n+\t\treturn err\n \t}\n \n-\tif err := sc.Err(); err != nil {\n-\t\treturn err\n+\tvar errs []error\n+\tfor _, m := range mounts {\n+\t\tif err := unmount(m.Mountpoint); err != nil {\n+\t\t\tlog.G(context.TODO()).WithFields(log.Fields{\n+\t\t\t\t\"mountpoint\": m.Mountpoint,\n+\t\t\t\t\"error\":      err,\n+\t\t\t}).Error(\"error unmounting mountpoint\")",
+        "comment_created_at": "2026-08-21T07:57:44+00:00",
+        "comment_author": "thaJeztah",
+        "comment_body": "Mountpoint is already part of the error-returned by `mount.Unmount`, so let me remove it here\nhttps://github.com/moby/moby/blob/bd54fafba923fe9133a3d880d5ff3eeb09a3bff9/vendor/github.com/moby/sys/mount/mount_unix.go#L32-L37",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "4376389592",
+    "pr_number": 54011,
+    "pr_file": "daemon/libnetwork/drivers/bridge/port_mapping_linux.go",
+    "created_at": "2026-10-26T10:49:09+00:00",
+    "commented_code": "}\n \n func (n *bridgeNetwork) unmapPBs(ctx context.Context, bindings []portmapperapi.PortBinding) error {\n+\terr := n.unmapPorts(ctx, bindings)\n+\tif fwErr := n.firewallerNetwork.DelPorts(ctx, collectFirewallPorts(bindings)); fwErr != nil {\n+\t\treturn fwErr",
+    "repo_full_name": "moby/moby",
+    "discussion_comments": [
+      {
+        "comment_id": "4376389592",
+        "repo_full_name": "moby/moby",
+        "pr_number": 54011,
+        "pr_file": "daemon/libnetwork/drivers/bridge/port_mapping_linux.go",
+        "discussion_id": "4376389592",
+        "commented_code": "@@ -426,6 +391,16 @@ func (n *bridgeNetwork) releasePorts(ep *bridgeEndpoint) error {\n }\n \n func (n *bridgeNetwork) unmapPBs(ctx context.Context, bindings []portmapperapi.PortBinding) error {\n+\terr := n.unmapPorts(ctx, bindings)\n+\tif fwErr := n.firewallerNetwork.DelPorts(ctx, collectFirewallPorts(bindings)); fwErr != nil {\n+\t\treturn fwErr",
+        "comment_created_at": "2026-10-26T10:49:09+00:00",
+        "comment_author": "robmry",
+        "comment_body": "This drops `err` from `unmapPorts` (e.g. a failed proxy stop) whenever `DelPorts` also fails. That was already the case before, but since these lines are changing anyway, how about:\n\n```go\nfwErr := n.firewallerNetwork.DelPorts(ctx, collectFirewallPorts(bindings))\nreturn errors.Join(err, fwErr)\n```",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "3388855449",
+    "pr_number": 52709,
+    "pr_file": "daemon/daemon.go",
+    "created_at": "2026-06-10T13:51:18+00:00",
+    "commented_code": "return daemon.defaultIsolation\n }\n \n+func startParallelStartupTask(ctx context.Context, sem *semaphore.Weighted, group *sync.WaitGroup, task func()) bool {\n+\tif err := sem.Acquire(ctx, 1); err != nil {\n+\t\treturn false\n+\t}",
+    "repo_full_name": "moby/moby",
+    "discussion_comments": [
+      {
+        "comment_id": "3388855449",
+        "repo_full_name": "moby/moby",
+        "pr_number": 52709,
+        "pr_file": "daemon/daemon.go",
+        "discussion_id": "3388855449",
+        "commented_code": "@@ -213,6 +213,17 @@ func (daemon *Daemon) DefaultIsolation() containertypes.Isolation {\n \treturn daemon.defaultIsolation\n }\n \n+func startParallelStartupTask(ctx context.Context, sem *semaphore.Weighted, group *sync.WaitGroup, task func()) bool {\n+\tif err := sem.Acquire(ctx, 1); err != nil {\n+\t\treturn false\n+\t}",
+        "comment_created_at": "2026-06-10T13:51:18+00:00",
+        "comment_author": "vvoland",
+        "comment_body": "None of the callers seems to handle the return value now.\n\nIf the semaphore fails to be acquired, we have a big issue because part of the startup is not executed.\n\nI think that's not something that should be silently ignored.\n\nWe should fail loudly in this case and not let the daemon start in a partially initialized state.",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "3392643699",
+        "repo_full_name": "moby/moby",
+        "pr_number": 52709,
+        "pr_file": "daemon/daemon.go",
+        "discussion_id": "3388855449",
+        "commented_code": "@@ -213,6 +213,17 @@ func (daemon *Daemon) DefaultIsolation() containertypes.Isolation {\n \treturn daemon.defaultIsolation\n }\n \n+func startParallelStartupTask(ctx context.Context, sem *semaphore.Weighted, group *sync.WaitGroup, task func()) bool {\n+\tif err := sem.Acquire(ctx, 1); err != nil {\n+\t\treturn false\n+\t}",
+        "comment_created_at": "2026-06-11T01:24:19+00:00",
+        "comment_author": "Komzpa",
+        "comment_body": "Updated in `10118cd6abfe71b39ff4163c04fbcb3898735f3c`: `startParallelStartupTask` now returns the semaphore acquire error, and the startup phases that use it return that error after waiting for any workers that were already started.\n\nThe swarm restart helper path cannot return an error, so it logs the acquire failure instead of silently skipping the remaining work.\n\nValidation:\n\n```console\ngofmt -w daemon/daemon.go daemon/daemon_test.go\ngit diff --check\ngo test -tags 'netgo journald no_libnftables' ./daemon -run '^TestStartParallelStartupTaskAcquiresBeforeStartingGoroutine$' -count=50\ngo test -tags 'netgo journald no_libnftables' ./daemon -run '^$' -count=1\n```",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "3490372703",
+        "repo_full_name": "moby/moby",
+        "pr_number": 52709,
+        "pr_file": "daemon/daemon.go",
+        "discussion_id": "3388855449",
+        "commented_code": "@@ -213,6 +213,17 @@ func (daemon *Daemon) DefaultIsolation() containertypes.Isolation {\n \treturn daemon.defaultIsolation\n }\n \n+func startParallelStartupTask(ctx context.Context, sem *semaphore.Weighted, group *sync.WaitGroup, task func()) bool {\n+\tif err := sem.Acquire(ctx, 1); err != nil {\n+\t\treturn false\n+\t}",
+        "comment_created_at": "2026-06-29T08:43:51+00:00",
+        "comment_author": "Komzpa",
+        "comment_body": "Updated in `b1f0c8dc827587e0d24b91689a40d60a270ccb47`: acquire failures are handled at each call site. Startup paths that can return an error now return it; the swarm restart path logs the failure and stops scheduling more restart work.",
+        "pr_file_module": null
+      }
+    ]
+  }
+]

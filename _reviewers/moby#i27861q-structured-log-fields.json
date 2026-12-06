@@ -1,0 +1,170 @@
+[
+  {
+    "discussion_id": "4710518021",
+    "pr_number": 54005,
+    "pr_file": "daemon/snapshotter/mount.go",
+    "created_at": "2026-11-26T15:34:54+00:00",
+    "commented_code": "if mntErr := unmount(target); mntErr != nil {\n \t\t\t\t\tlog.G(context.TODO()).Errorf(\"error unmounting %s: %v\", target, mntErr)\n \t\t\t\t}\n+\t\t\t\tm.deactivateTarget(target)\n \t\t\t\tif rmErr := os.Remove(target); rmErr != nil && !os.IsNotExist(rmErr) {\n \t\t\t\t\tlog.G(context.TODO()).Debugf(\"Failed to remove %s: %v: %v\", target, rmErr, err)\n \t\t\t\t}\n \t\t\t}\n \t\t}\n \t}()\n \n-\treturn m.base.Mount(mounts, containerID)\n+\t// The label ties the activation to the container's snapshot, so containerd GC\n+\t// keeps it while the snapshot exists and removes it with the snapshot.\n+\tmounts, err = m.activate(context.TODO(), m.activationKey(target), mounts, mount.WithLabels(map[string]string{\n+\t\t\"containerd.io/gc.bref.snapshot.\" + m.base.snapshotter: containerID,\n+\t}))\n+\tif err != nil {\n+\t\treturn target, err\n+\t}\n+\n+\t_, err = m.base.Mount(mounts, containerID)\n+\treturn target, err\n+}\n+\n+func (m *refCountMounter) WithTempMount(ctx context.Context, mounts []mount.Mount, f func(root string) error) error {\n+\treturn m.withTempMount(ctx, mounts, false, f)\n+}\n+\n+func (m *refCountMounter) WithReadonlyTempMount(ctx context.Context, mounts []mount.Mount, f func(root string) error) error {\n+\treturn m.withTempMount(ctx, mounts, true, f)\n+}\n+\n+// withTempMount keeps the mounts activated while they are mounted temporarily.\n+func (m *refCountMounter) withTempMount(ctx context.Context, mounts []mount.Mount, readonly bool, f func(root string) error) error {\n+\tkey := \"moby-\" + m.base.snapshotter + \"-tmp-\" + stringid.GenerateRandomID()\n+\t// Deferred first: a failed Activate may still have recorded the activation.\n+\tdefer func() {\n+\t\tif err := m.deactivate(context.WithoutCancel(ctx), key); err != nil {\n+\t\t\tlog.G(ctx).WithError(err).Warnf(\"failed to deactivate temporary mounts %s\", key)\n+\t\t}\n+\t}()\n+\tmounts, err := m.activate(ctx, key, mounts)\n+\tif err != nil {\n+\t\treturn err\n+\t}\n+\n+\tif readonly {\n+\t\treturn mount.WithReadonlyTempMount(ctx, mounts, f)\n+\t}\n+\treturn mount.WithTempMount(ctx, mounts, f)\n+}\n+\n+// activate activates the mounts with Mount Manager under key and returns what the caller still\n+// has to mount. The caller must deactivate key once they are unmounted.\n+func (m *refCountMounter) activate(ctx context.Context, key string, mounts []mount.Mount, opts ...mount.ActivateOpt) ([]mount.Mount, error) {\n+\tinfo, err := m.mm.Activate(ctx, key, mounts, opts...)\n+\tif cerrdefs.IsNotImplemented(err) {\n+\t\t// containerd's Mount Manager has no mounts to handle (e.g. overlayfs),\n+\t\t// or containerd has no Mount Manager, so the caller performs them all.\n+\t\treturn mounts, nil\n+\t}\n+\tif cerrdefs.IsAlreadyExists(err) {\n+\t\t// Reuse the activation that already exists under key, e.g. one left by a\n+\t\t// daemon that died between activating and mounting.\n+\t\tinfo, err = m.mm.Info(ctx, key)\n+\t\tif err != nil {\n+\t\t\treturn nil, fmt.Errorf(\"failed to get info on active mounts %s: %w\", key, err)\n+\t\t}\n+\t}\n+\tif err != nil {\n+\t\treturn nil, fmt.Errorf(\"failed to activate mounts %s: %w\", key, err)\n+\t}\n+\n+\tif len(info.System) == 0 && len(info.Active) > 0 {\n+\t\t// containerd's Mount Manager performed every mount under its own directory\n+\t\t// (e.g. a view of a single erofs layer). Let the caller bind the last mount\n+\t\t// point, which holds the resulting filesystem, to its target directory.\n+\t\treturn []mount.Mount{{\n+\t\t\tType:    \"bind\",\n+\t\t\tSource:  info.Active[len(info.Active)-1].MountPoint,\n+\t\t\tOptions: []string{\"rbind\"},\n+\t\t}}, nil\n+\t}\n+\t// containerd's Mount Manager performed the mounts that need it (e.g. the erofs\n+\t// layers) and left the rest (e.g. the overlay over them) to the caller.\n+\treturn info.System, nil\n+}\n+\n+func (m *refCountMounter) deactivate(ctx context.Context, key string) error {\n+\terr := m.mm.Deactivate(ctx, key)\n+\tif cerrdefs.IsNotFound(err) || cerrdefs.IsNotImplemented(err) {\n+\t\treturn nil\n+\t}\n+\treturn err\n+}\n+\n+// deactivateTarget deactivates the rootfs mounts of target once it is unmounted.\n+func (m *refCountMounter) deactivateTarget(target string) {\n+\tif isMounted(target) {\n+\t\tlog.G(context.TODO()).Warnf(\"keeping mounts of %s active: it is still mounted\", target)\n+\t\treturn\n+\t}\n+\tif err := m.deactivate(context.TODO(), m.activationKey(target)); err != nil {\n+\t\tlog.G(context.TODO()).Errorf(\"error deactivating mounts of %s: %v\", target, err)",
+    "repo_full_name": "moby/moby",
+    "discussion_comments": [
+      {
+        "comment_id": "4710518021",
+        "repo_full_name": "moby/moby",
+        "pr_number": 54005,
+        "pr_file": "daemon/snapshotter/mount.go",
+        "discussion_id": "4710518021",
+        "commented_code": "@@ -64,14 +74,112 @@ func (m *refCountMounter) Mount(mounts []mount.Mount, containerID string) (targe\n \t\t\t\tif mntErr := unmount(target); mntErr != nil {\n \t\t\t\t\tlog.G(context.TODO()).Errorf(\"error unmounting %s: %v\", target, mntErr)\n \t\t\t\t}\n+\t\t\t\tm.deactivateTarget(target)\n \t\t\t\tif rmErr := os.Remove(target); rmErr != nil && !os.IsNotExist(rmErr) {\n \t\t\t\t\tlog.G(context.TODO()).Debugf(\"Failed to remove %s: %v: %v\", target, rmErr, err)\n \t\t\t\t}\n \t\t\t}\n \t\t}\n \t}()\n \n-\treturn m.base.Mount(mounts, containerID)\n+\t// The label ties the activation to the container's snapshot, so containerd GC\n+\t// keeps it while the snapshot exists and removes it with the snapshot.\n+\tmounts, err = m.activate(context.TODO(), m.activationKey(target), mounts, mount.WithLabels(map[string]string{\n+\t\t\"containerd.io/gc.bref.snapshot.\" + m.base.snapshotter: containerID,\n+\t}))\n+\tif err != nil {\n+\t\treturn target, err\n+\t}\n+\n+\t_, err = m.base.Mount(mounts, containerID)\n+\treturn target, err\n+}\n+\n+func (m *refCountMounter) WithTempMount(ctx context.Context, mounts []mount.Mount, f func(root string) error) error {\n+\treturn m.withTempMount(ctx, mounts, false, f)\n+}\n+\n+func (m *refCountMounter) WithReadonlyTempMount(ctx context.Context, mounts []mount.Mount, f func(root string) error) error {\n+\treturn m.withTempMount(ctx, mounts, true, f)\n+}\n+\n+// withTempMount keeps the mounts activated while they are mounted temporarily.\n+func (m *refCountMounter) withTempMount(ctx context.Context, mounts []mount.Mount, readonly bool, f func(root string) error) error {\n+\tkey := \"moby-\" + m.base.snapshotter + \"-tmp-\" + stringid.GenerateRandomID()\n+\t// Deferred first: a failed Activate may still have recorded the activation.\n+\tdefer func() {\n+\t\tif err := m.deactivate(context.WithoutCancel(ctx), key); err != nil {\n+\t\t\tlog.G(ctx).WithError(err).Warnf(\"failed to deactivate temporary mounts %s\", key)\n+\t\t}\n+\t}()\n+\tmounts, err := m.activate(ctx, key, mounts)\n+\tif err != nil {\n+\t\treturn err\n+\t}\n+\n+\tif readonly {\n+\t\treturn mount.WithReadonlyTempMount(ctx, mounts, f)\n+\t}\n+\treturn mount.WithTempMount(ctx, mounts, f)\n+}\n+\n+// activate activates the mounts with Mount Manager under key and returns what the caller still\n+// has to mount. The caller must deactivate key once they are unmounted.\n+func (m *refCountMounter) activate(ctx context.Context, key string, mounts []mount.Mount, opts ...mount.ActivateOpt) ([]mount.Mount, error) {\n+\tinfo, err := m.mm.Activate(ctx, key, mounts, opts...)\n+\tif cerrdefs.IsNotImplemented(err) {\n+\t\t// containerd's Mount Manager has no mounts to handle (e.g. overlayfs),\n+\t\t// or containerd has no Mount Manager, so the caller performs them all.\n+\t\treturn mounts, nil\n+\t}\n+\tif cerrdefs.IsAlreadyExists(err) {\n+\t\t// Reuse the activation that already exists under key, e.g. one left by a\n+\t\t// daemon that died between activating and mounting.\n+\t\tinfo, err = m.mm.Info(ctx, key)\n+\t\tif err != nil {\n+\t\t\treturn nil, fmt.Errorf(\"failed to get info on active mounts %s: %w\", key, err)\n+\t\t}\n+\t}\n+\tif err != nil {\n+\t\treturn nil, fmt.Errorf(\"failed to activate mounts %s: %w\", key, err)\n+\t}\n+\n+\tif len(info.System) == 0 && len(info.Active) > 0 {\n+\t\t// containerd's Mount Manager performed every mount under its own directory\n+\t\t// (e.g. a view of a single erofs layer). Let the caller bind the last mount\n+\t\t// point, which holds the resulting filesystem, to its target directory.\n+\t\treturn []mount.Mount{{\n+\t\t\tType:    \"bind\",\n+\t\t\tSource:  info.Active[len(info.Active)-1].MountPoint,\n+\t\t\tOptions: []string{\"rbind\"},\n+\t\t}}, nil\n+\t}\n+\t// containerd's Mount Manager performed the mounts that need it (e.g. the erofs\n+\t// layers) and left the rest (e.g. the overlay over them) to the caller.\n+\treturn info.System, nil\n+}\n+\n+func (m *refCountMounter) deactivate(ctx context.Context, key string) error {\n+\terr := m.mm.Deactivate(ctx, key)\n+\tif cerrdefs.IsNotFound(err) || cerrdefs.IsNotImplemented(err) {\n+\t\treturn nil\n+\t}\n+\treturn err\n+}\n+\n+// deactivateTarget deactivates the rootfs mounts of target once it is unmounted.\n+func (m *refCountMounter) deactivateTarget(target string) {\n+\tif isMounted(target) {\n+\t\tlog.G(context.TODO()).Warnf(\"keeping mounts of %s active: it is still mounted\", target)\n+\t\treturn\n+\t}\n+\tif err := m.deactivate(context.TODO(), m.activationKey(target)); err != nil {\n+\t\tlog.G(context.TODO()).Errorf(\"error deactivating mounts of %s: %v\", target, err)",
+        "comment_created_at": "2026-11-26T15:34:54+00:00",
+        "comment_author": "thaJeztah",
+        "comment_body": "Is it safe to just \"log and continue\" for both of these?\n\n\nAlso; these could use structured logs (`WithField` / `WithFields`);\n\n```go\nlog.G(context.TODO()).WithField(\"target\", target).Warn(\"keeping mounts active: it is still mounted\")\n```\n\nAnd\n\n```go\nlog.G(context.TODO()).WithFields(log.Fields{\n\t\"error\":  err,\n\t\"target\": target,\n}).Error(\"error deactivating mounts\")\n```\n\n(not sure if `m.activationKey(target)` is useful for these and should be included or not)\n\n\n\n\n",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "4710632083",
+    "pr_number": 54005,
+    "pr_file": "daemon/snapshotter/mount.go",
+    "created_at": "2026-11-26T15:45:31+00:00",
+    "commented_code": "if mntErr := unmount(target); mntErr != nil {\n \t\t\t\t\tlog.G(context.TODO()).Errorf(\"error unmounting %s: %v\", target, mntErr)\n \t\t\t\t}\n-\t\t\t\tm.deactivateTarget(target)\n+\n+\t\t\t\tif err := m.deactivateTarget(target); err != nil {\n+\t\t\t\t\tlog.G(context.TODO()).WithError(err).Error(\"failed to clean up after failed mount\")",
+    "repo_full_name": "moby/moby",
+    "discussion_comments": [
+      {
+        "comment_id": "4710632083",
+        "repo_full_name": "moby/moby",
+        "pr_number": 54005,
+        "pr_file": "daemon/snapshotter/mount.go",
+        "discussion_id": "4710632083",
+        "commented_code": "@@ -74,7 +74,11 @@ func (m *refCountMounter) Mount(mounts []mount.Mount, containerID string) (targe\n \t\t\t\tif mntErr := unmount(target); mntErr != nil {\n \t\t\t\t\tlog.G(context.TODO()).Errorf(\"error unmounting %s: %v\", target, mntErr)\n \t\t\t\t}\n-\t\t\t\tm.deactivateTarget(target)\n+\n+\t\t\t\tif err := m.deactivateTarget(target); err != nil {\n+\t\t\t\t\tlog.G(context.TODO()).WithError(err).Error(\"failed to clean up after failed mount\")",
+        "comment_created_at": "2026-11-26T15:45:31+00:00",
+        "comment_author": "thaJeztah",
+        "comment_body": "Ah! Left a comment on an earlier commit; FWIW, we could use structured logs here (including the `target` as field?)",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "4720011377",
+        "repo_full_name": "moby/moby",
+        "pr_number": 54005,
+        "pr_file": "daemon/snapshotter/mount.go",
+        "discussion_id": "4710632083",
+        "commented_code": "@@ -74,7 +74,11 @@ func (m *refCountMounter) Mount(mounts []mount.Mount, containerID string) (targe\n \t\t\t\tif mntErr := unmount(target); mntErr != nil {\n \t\t\t\t\tlog.G(context.TODO()).Errorf(\"error unmounting %s: %v\", target, mntErr)\n \t\t\t\t}\n-\t\t\t\tm.deactivateTarget(target)\n+\n+\t\t\t\tif err := m.deactivateTarget(target); err != nil {\n+\t\t\t\t\tlog.G(context.TODO()).WithError(err).Error(\"failed to clean up after failed mount\")",
+        "comment_created_at": "2026-11-27T13:32:42+00:00",
+        "comment_author": "mike-sul",
+        "comment_body": "Done, with `error` and `target` in `WithFields`.",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "4710720347",
+    "pr_number": 54005,
+    "pr_file": "daemon/snapshotter/mount.go",
+    "created_at": "2026-11-26T15:53:39+00:00",
+    "commented_code": "func (m *refCountMounter) withTempMount(ctx context.Context, mounts []mount.Mount, readonly bool, f func(root string) error) error {\n \tkey := \"moby-\" + m.base.snapshotter + \"-tmp-\" + stringid.GenerateRandomID()\n \n-\tactiveMounts, err := m.activate(ctx, key, mounts)\n+\t// A caller may hold a non-expiring snapshot lease. Give the activation\n+\t// its own lease so GC can reclaim it if dockerd exits before Deactivate.\n+\tlease, err := m.leases.Create(ctx, leases.WithID(key), leases.WithExpiration(8*time.Hour))\n+\tif err != nil {\n+\t\treturn fmt.Errorf(\"failed to create temporary mount lease: %w\", err)\n+\t}\n+\tdefer func() {\n+\t\tif err := m.leases.Delete(context.WithoutCancel(ctx), lease); err != nil && !cerrdefs.IsNotFound(err) {\n+\t\t\tlog.G(ctx).WithError(err).WithField(\"lease\", lease.ID).Warn(\"failed to release temporary mount lease\")",
+    "repo_full_name": "moby/moby",
+    "discussion_comments": [
+      {
+        "comment_id": "4710720347",
+        "repo_full_name": "moby/moby",
+        "pr_number": 54005,
+        "pr_file": "daemon/snapshotter/mount.go",
+        "discussion_id": "4710720347",
+        "commented_code": "@@ -113,13 +117,25 @@ func (m *refCountMounter) WithReadonlyTempMount(ctx context.Context, mounts []mo\n func (m *refCountMounter) withTempMount(ctx context.Context, mounts []mount.Mount, readonly bool, f func(root string) error) error {\n \tkey := \"moby-\" + m.base.snapshotter + \"-tmp-\" + stringid.GenerateRandomID()\n \n-\tactiveMounts, err := m.activate(ctx, key, mounts)\n+\t// A caller may hold a non-expiring snapshot lease. Give the activation\n+\t// its own lease so GC can reclaim it if dockerd exits before Deactivate.\n+\tlease, err := m.leases.Create(ctx, leases.WithID(key), leases.WithExpiration(8*time.Hour))\n+\tif err != nil {\n+\t\treturn fmt.Errorf(\"failed to create temporary mount lease: %w\", err)\n+\t}\n+\tdefer func() {\n+\t\tif err := m.leases.Delete(context.WithoutCancel(ctx), lease); err != nil && !cerrdefs.IsNotFound(err) {\n+\t\t\tlog.G(ctx).WithError(err).WithField(\"lease\", lease.ID).Warn(\"failed to release temporary mount lease\")",
+        "comment_created_at": "2026-11-26T15:53:39+00:00",
+        "comment_author": "thaJeztah",
+        "comment_body": "oh; these should also use `WithFields` (plural) to avoid changing `WithXXX`, which creates a new entry for each.",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "4720012260",
+        "repo_full_name": "moby/moby",
+        "pr_number": 54005,
+        "pr_file": "daemon/snapshotter/mount.go",
+        "discussion_id": "4710720347",
+        "commented_code": "@@ -113,13 +117,25 @@ func (m *refCountMounter) WithReadonlyTempMount(ctx context.Context, mounts []mo\n func (m *refCountMounter) withTempMount(ctx context.Context, mounts []mount.Mount, readonly bool, f func(root string) error) error {\n \tkey := \"moby-\" + m.base.snapshotter + \"-tmp-\" + stringid.GenerateRandomID()\n \n-\tactiveMounts, err := m.activate(ctx, key, mounts)\n+\t// A caller may hold a non-expiring snapshot lease. Give the activation\n+\t// its own lease so GC can reclaim it if dockerd exits before Deactivate.\n+\tlease, err := m.leases.Create(ctx, leases.WithID(key), leases.WithExpiration(8*time.Hour))\n+\tif err != nil {\n+\t\treturn fmt.Errorf(\"failed to create temporary mount lease: %w\", err)\n+\t}\n+\tdefer func() {\n+\t\tif err := m.leases.Delete(context.WithoutCancel(ctx), lease); err != nil && !cerrdefs.IsNotFound(err) {\n+\t\t\tlog.G(ctx).WithError(err).WithField(\"lease\", lease.ID).Warn(\"failed to release temporary mount lease\")",
+        "comment_created_at": "2026-11-27T13:32:48+00:00",
+        "comment_author": "mike-sul",
+        "comment_body": "Done, both the lease and temporary deactivation logs use `WithFields` now.",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "4679297816",
+    "pr_number": 54269,
+    "pr_file": "daemon/containerd/image_snapshot.go",
+    "created_at": "2026-11-24T11:26:19+00:00",
+    "commented_code": "if err != nil {\n \t\treturn nil, err\n \t}\n+\tdefer func() {\n+\t\tif retErr != nil {\n+\t\t\tif err := ls.Delete(ctx, lease); err != nil && !cerrdefs.IsNotFound(err) {\n+\t\t\t\tlog.G(ctx).WithError(err).WithField(\"lease\", lease.ID).Warn(\"failed to release lease after layer creation failed\")",
+    "repo_full_name": "moby/moby",
+    "discussion_comments": [
+      {
+        "comment_id": "4679297816",
+        "repo_full_name": "moby/moby",
+        "pr_number": 54269,
+        "pr_file": "daemon/containerd/image_snapshot.go",
+        "discussion_id": "4679297816",
+        "commented_code": "@@ -67,6 +67,13 @@ func (i *ImageService) createLayer(descriptor *ocispec.Descriptor, layerName str\n \tif err != nil {\n \t\treturn nil, err\n \t}\n+\tdefer func() {\n+\t\tif retErr != nil {\n+\t\t\tif err := ls.Delete(ctx, lease); err != nil && !cerrdefs.IsNotFound(err) {\n+\t\t\t\tlog.G(ctx).WithError(err).WithField(\"lease\", lease.ID).Warn(\"failed to release lease after layer creation failed\")",
+        "comment_created_at": "2026-11-24T11:26:19+00:00",
+        "comment_author": "thaJeztah",
+        "comment_body": "nit: can use `WithFields` here, to prevent chaining `WithXXX`;\n\n```suggestion\n\t\t\t\tlog.G(ctx).WithFields(log.Fields{\"error\": err, \"lease\": lease.ID\"}).Warn(\"failed to release lease after layer creation failed\")\n```",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "3436239102",
+    "pr_number": 52901,
+    "pr_file": "daemon/containerd/service.go",
+    "created_at": "2026-06-18T13:42:43+00:00",
+    "commented_code": "// ImageDiskUsage returns the number of bytes used by content and layer stores\n // called from disk_usage.go\n func (i *ImageService) ImageDiskUsage(ctx context.Context) (int64, error) {\n-\tdiskUsage, err := i.layerDiskUsage(ctx)\n-\tif err != nil {\n-\t\treturn 0, err\n-\t}\n-\n-\t// Include the size of content size from the images.\n \timgs, err := i.images.List(ctx)\n \tif err != nil {\n \t\treturn 0, err\n \t}\n \n+\tvar diskUsage int64\n+\t// TODO(thaJeztah): do we need to take multiple snapshotters into account? See https://github.com/moby/moby/issues/45273\n+\tsnapshotter := i.client.SnapshotService(i.snapshotter)\n+\tvisitedSnapshots := make(map[string]struct{})\n \tvisitedImages := make(map[digest.Digest]struct{})\n \tfor _, img := range imgs {\n+\t\tlogger := log.G(ctx).WithFields(log.Fields{\n+\t\t\t\"image\":  img.Name,\n+\t\t\t\"target\": img.Target,\n+\t\t})\n+\t\tif err := i.walkImageManifests(ctx, img, func(platformImg *ImageManifest) error {\n+\t\t\tlogger := logger.WithField(\"manifest\", platformImg.Target())",
+    "repo_full_name": "moby/moby",
+    "discussion_comments": [
+      {
+        "comment_id": "3436239102",
+        "repo_full_name": "moby/moby",
+        "pr_number": 52901,
+        "pr_file": "daemon/containerd/service.go",
+        "discussion_id": "3436239102",
+        "commented_code": "@@ -162,19 +163,80 @@ func (i *ImageService) StorageDriver() string {\n // ImageDiskUsage returns the number of bytes used by content and layer stores\n // called from disk_usage.go\n func (i *ImageService) ImageDiskUsage(ctx context.Context) (int64, error) {\n-\tdiskUsage, err := i.layerDiskUsage(ctx)\n-\tif err != nil {\n-\t\treturn 0, err\n-\t}\n-\n-\t// Include the size of content size from the images.\n \timgs, err := i.images.List(ctx)\n \tif err != nil {\n \t\treturn 0, err\n \t}\n \n+\tvar diskUsage int64\n+\t// TODO(thaJeztah): do we need to take multiple snapshotters into account? See https://github.com/moby/moby/issues/45273\n+\tsnapshotter := i.client.SnapshotService(i.snapshotter)\n+\tvisitedSnapshots := make(map[string]struct{})\n \tvisitedImages := make(map[digest.Digest]struct{})\n \tfor _, img := range imgs {\n+\t\tlogger := log.G(ctx).WithFields(log.Fields{\n+\t\t\t\"image\":  img.Name,\n+\t\t\t\"target\": img.Target,\n+\t\t})\n+\t\tif err := i.walkImageManifests(ctx, img, func(platformImg *ImageManifest) error {\n+\t\t\tlogger := logger.WithField(\"manifest\", platformImg.Target())",
+        "comment_created_at": "2026-06-18T13:42:43+00:00",
+        "comment_author": "thaJeztah",
+        "comment_body": "Linter doesn't like this one; perhaps we should also consider inlining this one (and use `WithFields`), otherwise we unconditionally allocate a new logger in the loop, even if it's not used?\n\n```\ndaemon/containerd/service.go:182:4: shadow: declaration of \"logger\" shadows declaration at line 177 (govet)\n\t\t\tlogger := logger.WithField(\"manifest\", platformImg.Target())\n\t\t\t^\n```",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "3436244454",
+        "repo_full_name": "moby/moby",
+        "pr_number": 52901,
+        "pr_file": "daemon/containerd/service.go",
+        "discussion_id": "3436239102",
+        "commented_code": "@@ -162,19 +163,80 @@ func (i *ImageService) StorageDriver() string {\n // ImageDiskUsage returns the number of bytes used by content and layer stores\n // called from disk_usage.go\n func (i *ImageService) ImageDiskUsage(ctx context.Context) (int64, error) {\n-\tdiskUsage, err := i.layerDiskUsage(ctx)\n-\tif err != nil {\n-\t\treturn 0, err\n-\t}\n-\n-\t// Include the size of content size from the images.\n \timgs, err := i.images.List(ctx)\n \tif err != nil {\n \t\treturn 0, err\n \t}\n \n+\tvar diskUsage int64\n+\t// TODO(thaJeztah): do we need to take multiple snapshotters into account? See https://github.com/moby/moby/issues/45273\n+\tsnapshotter := i.client.SnapshotService(i.snapshotter)\n+\tvisitedSnapshots := make(map[string]struct{})\n \tvisitedImages := make(map[digest.Digest]struct{})\n \tfor _, img := range imgs {\n+\t\tlogger := log.G(ctx).WithFields(log.Fields{\n+\t\t\t\"image\":  img.Name,\n+\t\t\t\"target\": img.Target,\n+\t\t})\n+\t\tif err := i.walkImageManifests(ctx, img, func(platformImg *ImageManifest) error {\n+\t\t\tlogger := logger.WithField(\"manifest\", platformImg.Target())",
+        "comment_created_at": "2026-06-18T13:43:24+00:00",
+        "comment_author": "thaJeztah",
+        "comment_body": "Well, I guess we already do per image, but this one will be looping a lot more I think?",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "3436259129",
+    "pr_number": 52901,
+    "pr_file": "daemon/containerd/service.go",
+    "created_at": "2026-06-18T13:45:14+00:00",
+    "commented_code": "// ImageDiskUsage returns the number of bytes used by content and layer stores\n // called from disk_usage.go\n func (i *ImageService) ImageDiskUsage(ctx context.Context) (int64, error) {\n-\tdiskUsage, err := i.layerDiskUsage(ctx)\n-\tif err != nil {\n-\t\treturn 0, err\n-\t}\n-\n-\t// Include the size of content size from the images.\n \timgs, err := i.images.List(ctx)\n \tif err != nil {\n \t\treturn 0, err\n \t}\n \n+\tvar diskUsage int64\n+\t// TODO(thaJeztah): do we need to take multiple snapshotters into account? See https://github.com/moby/moby/issues/45273\n+\tsnapshotter := i.client.SnapshotService(i.snapshotter)\n+\tvisitedSnapshots := make(map[string]struct{})\n \tvisitedImages := make(map[digest.Digest]struct{})\n \tfor _, img := range imgs {\n+\t\tlogger := log.G(ctx).WithFields(log.Fields{\n+\t\t\t\"image\":  img.Name,\n+\t\t\t\"target\": img.Target,\n+\t\t})\n+\t\tif err := i.walkImageManifests(ctx, img, func(platformImg *ImageManifest) error {\n+\t\t\tlogger := logger.WithField(\"manifest\", platformImg.Target())\n+\t\t\tunpacked, err := platformImg.IsUnpacked(ctx, i.snapshotter)\n+\t\t\tif err != nil {\n+\t\t\t\tlogger.WithError(err).Warn(\"failed to check whether image manifest is unpacked\")\n+\t\t\t\treturn nil\n+\t\t\t}\n+\t\t\tif unpacked {\n+\t\t\t\tdiffIDs, err := platformImg.RootFS(ctx)\n+\t\t\t\tif err != nil {\n+\t\t\t\t\tlogger.WithError(err).Debug(\"failed to get image rootfs\")\n+\t\t\t\t\treturn nil\n+\t\t\t\t}\n+\n+\t\t\t\tfor snapshot := identity.ChainID(diffIDs).String(); snapshot != \"\"; {\n+\t\t\t\t\tif _, ok := visitedSnapshots[snapshot]; ok {\n+\t\t\t\t\t\tbreak\n+\t\t\t\t\t}\n+\t\t\t\t\tvisitedSnapshots[snapshot] = struct{}{}\n+\n+\t\t\t\t\tusage, err := snapshotter.Usage(ctx, snapshot)\n+\t\t\t\t\tif err != nil {\n+\t\t\t\t\t\tif cerrdefs.IsNotFound(err) {\n+\t\t\t\t\t\t\tlogger.WithField(\"snapshot\", snapshot).Debug(\"snapshot not found while counting image disk usage\")\n+\t\t\t\t\t\t\tbreak\n+\t\t\t\t\t\t}\n+\t\t\t\t\t\tlogger.WithError(err).WithField(\"snapshot\", snapshot).Warn(\"failed to get snapshot usage for image disk usage\")",
+    "repo_full_name": "moby/moby",
+    "discussion_comments": [
+      {
+        "comment_id": "3436259129",
+        "repo_full_name": "moby/moby",
+        "pr_number": 52901,
+        "pr_file": "daemon/containerd/service.go",
+        "discussion_id": "3436259129",
+        "commented_code": "@@ -162,19 +163,80 @@ func (i *ImageService) StorageDriver() string {\n // ImageDiskUsage returns the number of bytes used by content and layer stores\n // called from disk_usage.go\n func (i *ImageService) ImageDiskUsage(ctx context.Context) (int64, error) {\n-\tdiskUsage, err := i.layerDiskUsage(ctx)\n-\tif err != nil {\n-\t\treturn 0, err\n-\t}\n-\n-\t// Include the size of content size from the images.\n \timgs, err := i.images.List(ctx)\n \tif err != nil {\n \t\treturn 0, err\n \t}\n \n+\tvar diskUsage int64\n+\t// TODO(thaJeztah): do we need to take multiple snapshotters into account? See https://github.com/moby/moby/issues/45273\n+\tsnapshotter := i.client.SnapshotService(i.snapshotter)\n+\tvisitedSnapshots := make(map[string]struct{})\n \tvisitedImages := make(map[digest.Digest]struct{})\n \tfor _, img := range imgs {\n+\t\tlogger := log.G(ctx).WithFields(log.Fields{\n+\t\t\t\"image\":  img.Name,\n+\t\t\t\"target\": img.Target,\n+\t\t})\n+\t\tif err := i.walkImageManifests(ctx, img, func(platformImg *ImageManifest) error {\n+\t\t\tlogger := logger.WithField(\"manifest\", platformImg.Target())\n+\t\t\tunpacked, err := platformImg.IsUnpacked(ctx, i.snapshotter)\n+\t\t\tif err != nil {\n+\t\t\t\tlogger.WithError(err).Warn(\"failed to check whether image manifest is unpacked\")\n+\t\t\t\treturn nil\n+\t\t\t}\n+\t\t\tif unpacked {\n+\t\t\t\tdiffIDs, err := platformImg.RootFS(ctx)\n+\t\t\t\tif err != nil {\n+\t\t\t\t\tlogger.WithError(err).Debug(\"failed to get image rootfs\")\n+\t\t\t\t\treturn nil\n+\t\t\t\t}\n+\n+\t\t\t\tfor snapshot := identity.ChainID(diffIDs).String(); snapshot != \"\"; {\n+\t\t\t\t\tif _, ok := visitedSnapshots[snapshot]; ok {\n+\t\t\t\t\t\tbreak\n+\t\t\t\t\t}\n+\t\t\t\t\tvisitedSnapshots[snapshot] = struct{}{}\n+\n+\t\t\t\t\tusage, err := snapshotter.Usage(ctx, snapshot)\n+\t\t\t\t\tif err != nil {\n+\t\t\t\t\t\tif cerrdefs.IsNotFound(err) {\n+\t\t\t\t\t\t\tlogger.WithField(\"snapshot\", snapshot).Debug(\"snapshot not found while counting image disk usage\")\n+\t\t\t\t\t\t\tbreak\n+\t\t\t\t\t\t}\n+\t\t\t\t\t\tlogger.WithError(err).WithField(\"snapshot\", snapshot).Warn(\"failed to get snapshot usage for image disk usage\")",
+        "comment_created_at": "2026-06-18T13:45:14+00:00",
+        "comment_author": "thaJeztah",
+        "comment_body": "Oh; when updating, also want to avoid changing `WithError().WithField()` (each WithXX creates a new instance)",
+        "pr_file_module": null
+      }
+    ]
+  }
+]

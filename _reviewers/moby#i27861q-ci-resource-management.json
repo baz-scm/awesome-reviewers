@@ -1,0 +1,246 @@
+[
+  {
+    "discussion_id": "4738434123",
+    "pr_number": 54298,
+    "pr_file": ".github/workflows/validate-pr-comment.yml",
+    "created_at": "2026-11-30T11:20:50+00:00",
+    "commented_code": "+name: validate-pr-comment\n+\n+concurrency:\n+  # One reporter per PR branch rather than per commit, so a reporter for an\n+  # older commit can't overwrite the result for a newer one. Each reporter\n+  # covers all validation workflows, so a newer one can replace an older one.\n+  # Git ref names can't contain ':', so it separates the repository and branch\n+  # unambiguously; '-' can appear in both.\n+  group: ${{ github.workflow }}-${{ github.event.workflow_run.head_repository.full_name }}:${{ github.event.workflow_run.head_branch }}\n+  cancel-in-progress: true\n+\n+permissions:\n+  contents: read\n+\n+env:\n+  # Account that posts the comments, matching the token used to post them.\n+  BOT_LOGIN: github-actions[bot]\n+\n+# Runs from fork PRs get a read-only token, so they can't comment themselves.\n+# This workflow runs in the base repository context after they complete and\n+# reports their failures as a PR comment, hiding it once they pass.\n+on:\n+  workflow_run: # zizmor: ignore[dangerous-triggers] safe here, this workflow only reads run results through the API and never checks out or executes PR code\n+    workflows: [validate-pr, validate-milestone]\n+    types: [completed]\n+\n+jobs:\n+  comment:\n+    if: github.repository == 'moby/moby' && github.event.workflow_run.event == 'pull_request'\n+    permissions:\n+      actions: read\n+      checks: read\n+      pull-requests: write\n+    runs-on: ubuntu-26.04\n+    timeout-minutes: 5\n+    steps:\n+      - name: Update PR comment\n+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0\n+        with:\n+          script: |\n+            const { owner, repo } = context.repo;\n+            const run = context.payload.workflow_run;\n+\n+            // Fork runs have no pull_requests association. Include closed PRs\n+            // so closing one can't reassign its runs to the remaining open PR.\n+            const headRepo = run.head_repository?.full_name;\n+            if (!headRepo) {\n+              core.info('Head repository is gone, skipping');\n+              return;\n+            }\n+            const pulls = await github.paginate(github.rest.pulls.list, {\n+              owner,\n+              repo,\n+              state: 'all',\n+              head: `${run.head_repository.owner.login}:${run.head_branch}`,\n+              per_page: 100,\n+            });\n+            const open = pulls.filter(p => p.state === 'open' && p.head.repo?.full_name === headRepo);\n+            if (open.length !== 1) {\n+              core.info(`Found ${open.length} open PRs for ${headRepo}:${run.head_branch}, skipping`);\n+              return;\n+            }\n+            const [pr] = open;\n+\n+            // Act on the newest run of each validation workflow for the PR's\n+            // current head rather than on the triggering run, so runs completing\n+            // out of order or for outdated commits don't leave a stale comment.\n+            // While any of them is still pending, leave the comment alone; that\n+            // run reports once done. Keep in sync with on.workflow_run.workflows.\n+            const workflows = ['validate-pr.yml', 'validate-milestone.yml'];\n+            const latestRuns = [];\n+            for (const workflow of workflows) {\n+              const { data: { workflow_runs: runs } } = await github.rest.actions.listWorkflowRuns({\n+                owner,\n+                repo,\n+                workflow_id: workflow,\n+                head_sha: pr.head.sha,\n+                event: 'pull_request',\n+                per_page: 100,\n+              });\n+              const latest = runs.find(r =>\n+                r.head_repository?.full_name === headRepo && r.head_branch === pr.head.ref &&\n+                (!r.pull_requests?.length || r.pull_requests.some(p => p.number === pr.number))\n+              );\n+              if (!latest) {\n+                continue;\n+              }\n+              if (!latest.pull_requests?.length) {\n+                const candidates = pulls.filter(p =>\n+                  p.created_at <= latest.created_at && (!p.closed_at || latest.created_at <= p.closed_at)\n+                );\n+                if (candidates.length !== 1 || candidates[0].number !== pr.number) {\n+                  core.info(`Can't attribute ${workflow} run ${latest.id} to PR #${pr.number}, skipping`);\n+                  continue;\n+                }\n+              }\n+              if (latest.status !== 'completed') {\n+                core.info(`Latest ${workflow} run for ${pr.head.sha} is ${latest.status}, waiting`);\n+                return;\n+              }\n+              if (['success', 'failure'].includes(latest.conclusion)) {\n+                latestRuns.push(latest);\n+              }\n+            }\n+\n+            // Explanations for the error messages of the validation jobs.\n+            // Failures without a matching explanation are not commented on.\n+            const explanations = [\n+              {\n+                job: 'validate-milestone',\n+                match: /^PR must have a milestone set/,\n+                text: [\n+                  '**Milestone**: this PR has no milestone yet.',\n+                  'A maintainer will set it, so there is nothing to do on your side.',\n+                ],\n+              },\n+              {\n+                job: 'validate-milestone',\n+                match: /^This PR cannot be merged yet because milestone/,\n+                text: [\n+                  \"**Milestone**: this PR's milestone isn't the next release, which blocks it from being merged before it's due.\",\n+                  'If the milestone is intentional, there is nothing to do.',\n+                ],\n+              },\n+              {\n+                job: 'check-labels',\n+                match: /should also have an? '(area|kind)\\/\\*' label/,\n+                text: [\n+                  '**Labels**: this PR is marked for the release notes with an `impact/*` label, but is still missing an `area/*` or `kind/*` label.',\n+                  'A maintainer will add them, so there is nothing to do on your side.',\n+                ],\n+              },\n+              {\n+                job: 'check-changelog',\n+                match: /^Changelog section is empty/,\n+                text: [\n+                  '**Changelog**: this PR is marked for the release notes, but the `markdown changelog` block in the PR description is empty.',\n+                  'Please add a short description of the change for users of Docker Engine there.',\n+                ],\n+              },\n+              {\n+                job: 'check-changelog',\n+                match: /^Description looks too short/,\n+                text: [\n+                  '**Changelog**: the description in the `markdown changelog` block of the PR description is too short.',\n+                  'Please describe the change for users of Docker Engine in a sentence or so.',\n+                ],\n+              },\n+              {\n+                job: 'check-changelog',\n+                match: /^PR has a changelog description, but no changelog label/,\n+                text: [\n+                  '**Changelog**: the PR description has a changelog entry, but the PR has no `impact/*` label yet.',\n+                  'A maintainer will add the label, or let you know if the change does not need a changelog entry.',\n+                  'Please keep the entry in the meantime.',\n+                ],\n+              },\n+              {\n+                job: 'check-commit-references',\n+                match: /^commit [0-9a-f]+ contains a GitHub issue or PR reference/,\n+                text: [\n+                  '**Commit messages**: remove GitHub issue and PR references from the flagged commit messages.',\n+                  'Use a commit hash if a reference is needed, or put the issue or PR link in the PR description.',\n+                ],\n+              },\n+              {\n+                job: 'check-agent-coauthors',\n+                match: /^Commit [0-9a-f]+ credits an AI agent as a co-author/,\n+                text: [\n+                  '**Commit authors**: remove AI agents from the `Co-Authored-By` trailers of the flagged commits.',\n+                  'Credit the tool in the PR description instead.',\n+                ],\n+              },\n+              {\n+                job: 'check-pr-branch',\n+                match: /but its title suggests otherwise/,\n+                text: [\n+                  \"**Target branch**: the PR title doesn't match the branch the PR targets.\",\n+                  'PRs against a release branch must start the title with the branch name in square brackets, for example `[docker-29.x] Fix something`, or `[docker-29.x backport] Fix something` for backports.',\n+                  'PRs against `master` need no prefix.',\n+                  'Please fix the title, or change the base branch if the PR targets the wrong one.',\n+                ],\n+              },\n+            ];\n+\n+            const sections = new Set();\n+            for (const latest of latestRuns.filter(r => r.conclusion === 'failure')) {\n+              const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun, {\n+                owner,\n+                repo,\n+                run_id: latest.id,\n+              });\n+              for (const job of jobs.filter(j => j.conclusion === 'failure' && explanations.some(e => e.job === j.name))) {\n+                const annotations = await github.paginate(github.rest.checks.listAnnotations, {\n+                  owner,\n+                  repo,\n+                  check_run_id: job.id,\n+                });\n+                for (const a of annotations.filter(a => a.annotation_level === 'failure')) {\n+                  const e = explanations.find(e => e.job === job.name && e.match.test(a.message));\n+                  if (e) {\n+                    sections.add(e.text.join('\n'));\n+                  }\n+                }\n+              }\n+            }\n+\n+            // Report confirmed failures even if the other validator was\n+            // cancelled, but don't retire a comment on incomplete evidence.\n+            if (sections.size === 0 && latestRuns.length !== workflows.length) {\n+              return;\n+            }\n+\n+            const marker = '<!-- validate-pr-comment -->';\n+            const comments = await github.paginate(github.rest.issues.listComments, {\n+              owner,\n+              repo,\n+              issue_number: pr.number,\n+            });\n+            // Comments are hidden as outdated once fixed. A hidden comment is\n+            // only reused while it's the last one on the PR, so new failures\n+            // aren't buried above later discussion.\n+            let existing = comments.findLast(c => c.user.login === process.env.BOT_LOGIN && c.body.includes(marker));\n+            let hidden = false;\n+            if (existing) {\n+              const { node } = await github.graphql(\n+                'query($id: ID!) { node(id: $id) { ... on IssueComment { isMinimized } } }',\n+                { id: existing.node_id },\n+              );\n+              hidden = node.isMinimized;\n+              if (hidden && existing.id !== comments.at(-1).id) {\n+                existing = undefined;\n+              }\n+            }\n+\n+            if (sections.size === 0) {\n+              if (existing && !hidden) {\n+                await github.graphql(\n+                  'mutation($id: ID!) { minimizeComment(input: { subjectId: $id, classifier: OUTDATED }) { clientMutationId } }',\n+                  { id: existing.node_id },\n+                );\n+                core.info(`Hid comment on PR #${pr.number} as outdated`);\n+              }\n+              return;\n+            }\n+\n+            const body = [\n+              marker,\n+              `Some [PR checks](${pr.html_url}/checks) failed:`,\n+              '',\n+              ...[...sections].flatMap(s => [s, '']),\n+              'This comment is hidden once these are fixed.',\n+            ].join('\n');\n+\n+            if (existing) {\n+              if (hidden) {\n+                await github.graphql(\n+                  'mutation($id: ID!) { unminimizeComment(input: { subjectId: $id }) { clientMutationId } }',\n+                  { id: existing.node_id },\n+                );\n+              }\n+              await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });",
+    "repo_full_name": "moby/moby",
+    "discussion_comments": [
+      {
+        "comment_id": "4738434123",
+        "repo_full_name": "moby/moby",
+        "pr_number": 54298,
+        "pr_file": ".github/workflows/validate-pr-comment.yml",
+        "discussion_id": "4738434123",
+        "commented_code": "@@ -0,0 +1,266 @@\n+name: validate-pr-comment\n+\n+concurrency:\n+  # One reporter per PR branch rather than per commit, so a reporter for an\n+  # older commit can't overwrite the result for a newer one. Each reporter\n+  # covers all validation workflows, so a newer one can replace an older one.\n+  # Git ref names can't contain ':', so it separates the repository and branch\n+  # unambiguously; '-' can appear in both.\n+  group: ${{ github.workflow }}-${{ github.event.workflow_run.head_repository.full_name }}:${{ github.event.workflow_run.head_branch }}\n+  cancel-in-progress: true\n+\n+permissions:\n+  contents: read\n+\n+env:\n+  # Account that posts the comments, matching the token used to post them.\n+  BOT_LOGIN: github-actions[bot]\n+\n+# Runs from fork PRs get a read-only token, so they can't comment themselves.\n+# This workflow runs in the base repository context after they complete and\n+# reports their failures as a PR comment, hiding it once they pass.\n+on:\n+  workflow_run: # zizmor: ignore[dangerous-triggers] safe here, this workflow only reads run results through the API and never checks out or executes PR code\n+    workflows: [validate-pr, validate-milestone]\n+    types: [completed]\n+\n+jobs:\n+  comment:\n+    if: github.repository == 'moby/moby' && github.event.workflow_run.event == 'pull_request'\n+    permissions:\n+      actions: read\n+      checks: read\n+      pull-requests: write\n+    runs-on: ubuntu-26.04\n+    timeout-minutes: 5\n+    steps:\n+      - name: Update PR comment\n+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0\n+        with:\n+          script: |\n+            const { owner, repo } = context.repo;\n+            const run = context.payload.workflow_run;\n+\n+            // Fork runs have no pull_requests association. Include closed PRs\n+            // so closing one can't reassign its runs to the remaining open PR.\n+            const headRepo = run.head_repository?.full_name;\n+            if (!headRepo) {\n+              core.info('Head repository is gone, skipping');\n+              return;\n+            }\n+            const pulls = await github.paginate(github.rest.pulls.list, {\n+              owner,\n+              repo,\n+              state: 'all',\n+              head: `${run.head_repository.owner.login}:${run.head_branch}`,\n+              per_page: 100,\n+            });\n+            const open = pulls.filter(p => p.state === 'open' && p.head.repo?.full_name === headRepo);\n+            if (open.length !== 1) {\n+              core.info(`Found ${open.length} open PRs for ${headRepo}:${run.head_branch}, skipping`);\n+              return;\n+            }\n+            const [pr] = open;\n+\n+            // Act on the newest run of each validation workflow for the PR's\n+            // current head rather than on the triggering run, so runs completing\n+            // out of order or for outdated commits don't leave a stale comment.\n+            // While any of them is still pending, leave the comment alone; that\n+            // run reports once done. Keep in sync with on.workflow_run.workflows.\n+            const workflows = ['validate-pr.yml', 'validate-milestone.yml'];\n+            const latestRuns = [];\n+            for (const workflow of workflows) {\n+              const { data: { workflow_runs: runs } } = await github.rest.actions.listWorkflowRuns({\n+                owner,\n+                repo,\n+                workflow_id: workflow,\n+                head_sha: pr.head.sha,\n+                event: 'pull_request',\n+                per_page: 100,\n+              });\n+              const latest = runs.find(r =>\n+                r.head_repository?.full_name === headRepo && r.head_branch === pr.head.ref &&\n+                (!r.pull_requests?.length || r.pull_requests.some(p => p.number === pr.number))\n+              );\n+              if (!latest) {\n+                continue;\n+              }\n+              if (!latest.pull_requests?.length) {\n+                const candidates = pulls.filter(p =>\n+                  p.created_at <= latest.created_at && (!p.closed_at || latest.created_at <= p.closed_at)\n+                );\n+                if (candidates.length !== 1 || candidates[0].number !== pr.number) {\n+                  core.info(`Can't attribute ${workflow} run ${latest.id} to PR #${pr.number}, skipping`);\n+                  continue;\n+                }\n+              }\n+              if (latest.status !== 'completed') {\n+                core.info(`Latest ${workflow} run for ${pr.head.sha} is ${latest.status}, waiting`);\n+                return;\n+              }\n+              if (['success', 'failure'].includes(latest.conclusion)) {\n+                latestRuns.push(latest);\n+              }\n+            }\n+\n+            // Explanations for the error messages of the validation jobs.\n+            // Failures without a matching explanation are not commented on.\n+            const explanations = [\n+              {\n+                job: 'validate-milestone',\n+                match: /^PR must have a milestone set/,\n+                text: [\n+                  '**Milestone**: this PR has no milestone yet.',\n+                  'A maintainer will set it, so there is nothing to do on your side.',\n+                ],\n+              },\n+              {\n+                job: 'validate-milestone',\n+                match: /^This PR cannot be merged yet because milestone/,\n+                text: [\n+                  \"**Milestone**: this PR's milestone isn't the next release, which blocks it from being merged before it's due.\",\n+                  'If the milestone is intentional, there is nothing to do.',\n+                ],\n+              },\n+              {\n+                job: 'check-labels',\n+                match: /should also have an? '(area|kind)\\/\\*' label/,\n+                text: [\n+                  '**Labels**: this PR is marked for the release notes with an `impact/*` label, but is still missing an `area/*` or `kind/*` label.',\n+                  'A maintainer will add them, so there is nothing to do on your side.',\n+                ],\n+              },\n+              {\n+                job: 'check-changelog',\n+                match: /^Changelog section is empty/,\n+                text: [\n+                  '**Changelog**: this PR is marked for the release notes, but the `markdown changelog` block in the PR description is empty.',\n+                  'Please add a short description of the change for users of Docker Engine there.',\n+                ],\n+              },\n+              {\n+                job: 'check-changelog',\n+                match: /^Description looks too short/,\n+                text: [\n+                  '**Changelog**: the description in the `markdown changelog` block of the PR description is too short.',\n+                  'Please describe the change for users of Docker Engine in a sentence or so.',\n+                ],\n+              },\n+              {\n+                job: 'check-changelog',\n+                match: /^PR has a changelog description, but no changelog label/,\n+                text: [\n+                  '**Changelog**: the PR description has a changelog entry, but the PR has no `impact/*` label yet.',\n+                  'A maintainer will add the label, or let you know if the change does not need a changelog entry.',\n+                  'Please keep the entry in the meantime.',\n+                ],\n+              },\n+              {\n+                job: 'check-commit-references',\n+                match: /^commit [0-9a-f]+ contains a GitHub issue or PR reference/,\n+                text: [\n+                  '**Commit messages**: remove GitHub issue and PR references from the flagged commit messages.',\n+                  'Use a commit hash if a reference is needed, or put the issue or PR link in the PR description.',\n+                ],\n+              },\n+              {\n+                job: 'check-agent-coauthors',\n+                match: /^Commit [0-9a-f]+ credits an AI agent as a co-author/,\n+                text: [\n+                  '**Commit authors**: remove AI agents from the `Co-Authored-By` trailers of the flagged commits.',\n+                  'Credit the tool in the PR description instead.',\n+                ],\n+              },\n+              {\n+                job: 'check-pr-branch',\n+                match: /but its title suggests otherwise/,\n+                text: [\n+                  \"**Target branch**: the PR title doesn't match the branch the PR targets.\",\n+                  'PRs against a release branch must start the title with the branch name in square brackets, for example `[docker-29.x] Fix something`, or `[docker-29.x backport] Fix something` for backports.',\n+                  'PRs against `master` need no prefix.',\n+                  'Please fix the title, or change the base branch if the PR targets the wrong one.',\n+                ],\n+              },\n+            ];\n+\n+            const sections = new Set();\n+            for (const latest of latestRuns.filter(r => r.conclusion === 'failure')) {\n+              const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun, {\n+                owner,\n+                repo,\n+                run_id: latest.id,\n+              });\n+              for (const job of jobs.filter(j => j.conclusion === 'failure' && explanations.some(e => e.job === j.name))) {\n+                const annotations = await github.paginate(github.rest.checks.listAnnotations, {\n+                  owner,\n+                  repo,\n+                  check_run_id: job.id,\n+                });\n+                for (const a of annotations.filter(a => a.annotation_level === 'failure')) {\n+                  const e = explanations.find(e => e.job === job.name && e.match.test(a.message));\n+                  if (e) {\n+                    sections.add(e.text.join('\\n'));\n+                  }\n+                }\n+              }\n+            }\n+\n+            // Report confirmed failures even if the other validator was\n+            // cancelled, but don't retire a comment on incomplete evidence.\n+            if (sections.size === 0 && latestRuns.length !== workflows.length) {\n+              return;\n+            }\n+\n+            const marker = '<!-- validate-pr-comment -->';\n+            const comments = await github.paginate(github.rest.issues.listComments, {\n+              owner,\n+              repo,\n+              issue_number: pr.number,\n+            });\n+            // Comments are hidden as outdated once fixed. A hidden comment is\n+            // only reused while it's the last one on the PR, so new failures\n+            // aren't buried above later discussion.\n+            let existing = comments.findLast(c => c.user.login === process.env.BOT_LOGIN && c.body.includes(marker));\n+            let hidden = false;\n+            if (existing) {\n+              const { node } = await github.graphql(\n+                'query($id: ID!) { node(id: $id) { ... on IssueComment { isMinimized } } }',\n+                { id: existing.node_id },\n+              );\n+              hidden = node.isMinimized;\n+              if (hidden && existing.id !== comments.at(-1).id) {\n+                existing = undefined;\n+              }\n+            }\n+\n+            if (sections.size === 0) {\n+              if (existing && !hidden) {\n+                await github.graphql(\n+                  'mutation($id: ID!) { minimizeComment(input: { subjectId: $id, classifier: OUTDATED }) { clientMutationId } }',\n+                  { id: existing.node_id },\n+                );\n+                core.info(`Hid comment on PR #${pr.number} as outdated`);\n+              }\n+              return;\n+            }\n+\n+            const body = [\n+              marker,\n+              `Some [PR checks](${pr.html_url}/checks) failed:`,\n+              '',\n+              ...[...sections].flatMap(s => [s, '']),\n+              'This comment is hidden once these are fixed.',\n+            ].join('\\n');\n+\n+            if (existing) {\n+              if (hidden) {\n+                await github.graphql(\n+                  'mutation($id: ID!) { unminimizeComment(input: { subjectId: $id }) { clientMutationId } }',\n+                  { id: existing.node_id },\n+                );\n+              }\n+              await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });",
+        "comment_created_at": "2026-11-30T11:20:50+00:00",
+        "comment_author": "thaJeztah",
+        "comment_body": "Perhaps we should also check if the body needs updating, and skip if it didn't change?\n\n```js\nif (existing.body !== body) {\n  await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });\n}\n```",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "4678785418",
+    "pr_number": 54206,
+    "pr_file": ".github/workflows/vm.yml",
+    "created_at": "2026-11-24T10:42:03+00:00",
+    "commented_code": "# openSUSE Tumbleweed is a rolling release, and provides coverage for\n           # a recent kernel and SELinux in enforcing mode\n           - template: template:experimental/opensuse-tumbleweed\n+          # Fedora Rawhide provides coverage for the current pre-release kernel\n+          - template: template:experimental/fedora-rawhide",
+    "repo_full_name": "moby/moby",
+    "discussion_comments": [
+      {
+        "comment_id": "4678785418",
+        "repo_full_name": "moby/moby",
+        "pr_number": 54206,
+        "pr_file": ".github/workflows/vm.yml",
+        "discussion_id": "4678785418",
+        "commented_code": "@@ -38,6 +38,8 @@ jobs:\n           # openSUSE Tumbleweed is a rolling release, and provides coverage for\n           # a recent kernel and SELinux in enforcing mode\n           - template: template:experimental/opensuse-tumbleweed\n+          # Fedora Rawhide provides coverage for the current pre-release kernel\n+          - template: template:experimental/fedora-rawhide",
+        "comment_created_at": "2026-11-24T10:42:03+00:00",
+        "comment_author": "vvoland",
+        "comment_body": "Could this replace `opensuse-tumbleweed`?",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "4678969343",
+        "repo_full_name": "moby/moby",
+        "pr_number": 54206,
+        "pr_file": ".github/workflows/vm.yml",
+        "discussion_id": "4678785418",
+        "commented_code": "@@ -38,6 +38,8 @@ jobs:\n           # openSUSE Tumbleweed is a rolling release, and provides coverage for\n           # a recent kernel and SELinux in enforcing mode\n           - template: template:experimental/opensuse-tumbleweed\n+          # Fedora Rawhide provides coverage for the current pre-release kernel\n+          - template: template:experimental/fedora-rawhide",
+        "comment_created_at": "2026-11-24T10:57:55+00:00",
+        "comment_author": "AkihiroSuda",
+        "comment_body": "Almost yes, but there were several SUSE-specific issues, so probably it is worth keeping openSUSE (does not necessarily need to be Tumbleweed).\n\nBelow was investigated by Claude:\n\n> - PAM sets XDG_CONFIG_HOME/XDG_DATA_HOME. On SUSE these pointed at root's home. sudo --preserve-env passed them to the rootless daemon, which  then failed to read its configuration. Fixed in d3b07d8b79 (hack/make/.integration-daemon-start).\n> - /tmp is a small tmpfs. It's too small for the test daemons' data roots and used up guest memory, so the tests now run from /var/tmp  (d3b07d8b79).\n> - Preinstalled rsync breaks limactl cp (lima-vm/lima#5500), hence the --backend=scp workaround in .vm.yml.\n> - Rootless TLS (#42080): Tumbleweed symlinks /etc/ssl/certs to ../../var/lib/ca-certificates/pem. RootlessKit's --copy-up=/etc breaks those relative symlinks, so docker pull failed with x509: certificate signed by unknown authority. rootless-containers/rootlesskit#225 is still open.\n",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "4679066240",
+        "repo_full_name": "moby/moby",
+        "pr_number": 54206,
+        "pr_file": ".github/workflows/vm.yml",
+        "discussion_id": "4678785418",
+        "commented_code": "@@ -38,6 +38,8 @@ jobs:\n           # openSUSE Tumbleweed is a rolling release, and provides coverage for\n           # a recent kernel and SELinux in enforcing mode\n           - template: template:experimental/opensuse-tumbleweed\n+          # Fedora Rawhide provides coverage for the current pre-release kernel\n+          - template: template:experimental/fedora-rawhide",
+        "comment_created_at": "2026-11-24T11:07:01+00:00",
+        "comment_author": "vvoland",
+        "comment_body": "Trying to avoid exploding our CI matrix too much... Alternatively, maybe we could have a pre-release kernel in openSUSE?",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "4687357711",
+        "repo_full_name": "moby/moby",
+        "pr_number": 54206,
+        "pr_file": ".github/workflows/vm.yml",
+        "discussion_id": "4678785418",
+        "commented_code": "@@ -38,6 +38,8 @@ jobs:\n           # openSUSE Tumbleweed is a rolling release, and provides coverage for\n           # a recent kernel and SELinux in enforcing mode\n           - template: template:experimental/opensuse-tumbleweed\n+          # Fedora Rawhide provides coverage for the current pre-release kernel\n+          - template: template:experimental/fedora-rawhide",
+        "comment_created_at": "2026-11-24T22:23:27+00:00",
+        "comment_author": "AkihiroSuda",
+        "comment_body": "> Alternatively, maybe we could have a pre-release kernel in openSUSE?\r\n\r\nSounds complicated, especially when we want to test other pre-release components such as systemd.\r\n\r\nAnother alternative idea: run Tumbleweed or Rawhide only on `workflow_dispatch` triggers?\r\n\r\n",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "4695905458",
+        "repo_full_name": "moby/moby",
+        "pr_number": 54206,
+        "pr_file": ".github/workflows/vm.yml",
+        "discussion_id": "4678785418",
+        "commented_code": "@@ -38,6 +38,8 @@ jobs:\n           # openSUSE Tumbleweed is a rolling release, and provides coverage for\n           # a recent kernel and SELinux in enforcing mode\n           - template: template:experimental/opensuse-tumbleweed\n+          # Fedora Rawhide provides coverage for the current pre-release kernel\n+          - template: template:experimental/fedora-rawhide",
+        "comment_created_at": "2026-11-25T13:53:59+00:00",
+        "comment_author": "vvoland",
+        "comment_body": "Perhaps nightly would work? We should figure out what's the best way to surface these because I'm sure that it will be hard to keep an eye on the workflow \ud83d\ude05 \n\n2 ideas I have for now:\n- Special issue where actions bot could write comment and ping us?\n- Post to some channel in our community Slack?",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "4695916396",
+        "repo_full_name": "moby/moby",
+        "pr_number": 54206,
+        "pr_file": ".github/workflows/vm.yml",
+        "discussion_id": "4678785418",
+        "commented_code": "@@ -38,6 +38,8 @@ jobs:\n           # openSUSE Tumbleweed is a rolling release, and provides coverage for\n           # a recent kernel and SELinux in enforcing mode\n           - template: template:experimental/opensuse-tumbleweed\n+          # Fedora Rawhide provides coverage for the current pre-release kernel\n+          - template: template:experimental/fedora-rawhide",
+        "comment_created_at": "2026-11-25T13:54:47+00:00",
+        "comment_author": "vvoland",
+        "comment_body": "workflow_dispatch would still be a good first step though",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "4696074338",
+        "repo_full_name": "moby/moby",
+        "pr_number": 54206,
+        "pr_file": ".github/workflows/vm.yml",
+        "discussion_id": "4678785418",
+        "commented_code": "@@ -38,6 +38,8 @@ jobs:\n           # openSUSE Tumbleweed is a rolling release, and provides coverage for\n           # a recent kernel and SELinux in enforcing mode\n           - template: template:experimental/opensuse-tumbleweed\n+          # Fedora Rawhide provides coverage for the current pre-release kernel\n+          - template: template:experimental/fedora-rawhide",
+        "comment_created_at": "2026-11-25T14:06:33+00:00",
+        "comment_author": "AkihiroSuda",
+        "comment_body": "> Special issue where actions bot could write comment and ping us?\r\n\r\nSGTM, similar to:\r\n- https://github.com/containerd/nerdctl/issues/5202",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "4696152144",
+        "repo_full_name": "moby/moby",
+        "pr_number": 54206,
+        "pr_file": ".github/workflows/vm.yml",
+        "discussion_id": "4678785418",
+        "commented_code": "@@ -38,6 +38,8 @@ jobs:\n           # openSUSE Tumbleweed is a rolling release, and provides coverage for\n           # a recent kernel and SELinux in enforcing mode\n           - template: template:experimental/opensuse-tumbleweed\n+          # Fedora Rawhide provides coverage for the current pre-release kernel\n+          - template: template:experimental/fedora-rawhide",
+        "comment_created_at": "2026-11-25T14:12:32+00:00",
+        "comment_author": "AkihiroSuda",
+        "comment_body": "Shall we move the discussion to:\r\n- https://github.com/moby/moby/issues/54296",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "4695397034",
+    "pr_number": 54295,
+    "pr_file": ".github/workflows/zizmor.yml",
+    "created_at": "2026-11-25T13:12:47+00:00",
+    "commented_code": "jobs:\n   run:\n     if: github.repository == 'moby/moby'\n-    uses: crazy-max/.github/.github/workflows/zizmor.yml@f91220cba053bd54299ba645a599ee8ed436f222 # v1.11.0\n+    runs-on: ubuntu-slim",
+    "repo_full_name": "moby/moby",
+    "discussion_comments": [
+      {
+        "comment_id": "4695397034",
+        "repo_full_name": "moby/moby",
+        "pr_number": 54295,
+        "pr_file": ".github/workflows/zizmor.yml",
+        "discussion_id": "4695397034",
+        "commented_code": "@@ -26,11 +26,20 @@ on:\n jobs:\n   run:\n     if: github.repository == 'moby/moby'\n-    uses: crazy-max/.github/.github/workflows/zizmor.yml@f91220cba053bd54299ba645a599ee8ed436f222 # v1.11.0\n+    runs-on: ubuntu-slim",
+        "comment_created_at": "2026-11-25T13:12:47+00:00",
+        "comment_author": "crazy-max",
+        "comment_body": "```suggestion\n    runs-on: ubuntu-26.04\n```\n\nShould stay on regular, I recall zizmor had issues with slim in the past",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "4695499250",
+        "repo_full_name": "moby/moby",
+        "pr_number": 54295,
+        "pr_file": ".github/workflows/zizmor.yml",
+        "discussion_id": "4695397034",
+        "commented_code": "@@ -26,11 +26,20 @@ on:\n jobs:\n   run:\n     if: github.repository == 'moby/moby'\n-    uses: crazy-max/.github/.github/workflows/zizmor.yml@f91220cba053bd54299ba645a599ee8ed436f222 # v1.11.0\n+    runs-on: ubuntu-slim",
+        "comment_created_at": "2026-11-25T13:21:16+00:00",
+        "comment_author": "thaJeztah",
+        "comment_body": "I see a note in their readme https://github.com/zizmorcore/zizmor-action/blob/main/README.md\n\n> Starting with v0.7.0, this action is now compatible with ubuntu-slim runners. Previous versions remain incompatible with ubuntu-slim.",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "4696343269",
+        "repo_full_name": "moby/moby",
+        "pr_number": 54295,
+        "pr_file": ".github/workflows/zizmor.yml",
+        "discussion_id": "4695397034",
+        "commented_code": "@@ -26,11 +26,20 @@ on:\n jobs:\n   run:\n     if: github.repository == 'moby/moby'\n-    uses: crazy-max/.github/.github/workflows/zizmor.yml@f91220cba053bd54299ba645a599ee8ed436f222 # v1.11.0\n+    runs-on: ubuntu-slim",
+        "comment_created_at": "2026-11-25T14:27:16+00:00",
+        "comment_author": "crazy-max",
+        "comment_body": "Yes so maybe better to stay on regular as other jobs in our pipelines?",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "4696567195",
+        "repo_full_name": "moby/moby",
+        "pr_number": 54295,
+        "pr_file": ".github/workflows/zizmor.yml",
+        "discussion_id": "4695397034",
+        "commented_code": "@@ -26,11 +26,20 @@ on:\n jobs:\n   run:\n     if: github.repository == 'moby/moby'\n-    uses: crazy-max/.github/.github/workflows/zizmor.yml@f91220cba053bd54299ba645a599ee8ed436f222 # v1.11.0\n+    runs-on: ubuntu-slim",
+        "comment_created_at": "2026-11-25T14:44:10+00:00",
+        "comment_author": "thaJeztah",
+        "comment_body": "Looks like the reason it didn't work because docker is not available in the `ubuntu-slim`, so they no longer run in a container; https://github.com/zizmorcore/zizmor-action/commit/a91218c45134530ecc7aefc3eec3f997a279ad37 https://github.com/zizmorcore/zizmor-action/pull/169",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "4696726433",
+        "repo_full_name": "moby/moby",
+        "pr_number": 54295,
+        "pr_file": ".github/workflows/zizmor.yml",
+        "discussion_id": "4695397034",
+        "commented_code": "@@ -26,11 +26,20 @@ on:\n jobs:\n   run:\n     if: github.repository == 'moby/moby'\n-    uses: crazy-max/.github/.github/workflows/zizmor.yml@f91220cba053bd54299ba645a599ee8ed436f222 # v1.11.0\n+    runs-on: ubuntu-slim",
+        "comment_created_at": "2026-11-25T14:56:03+00:00",
+        "comment_author": "crazy-max",
+        "comment_body": "Yeah but still why being on slim while the rest of our ci works with regular?",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "4696922522",
+        "repo_full_name": "moby/moby",
+        "pr_number": 54295,
+        "pr_file": ".github/workflows/zizmor.yml",
+        "discussion_id": "4695397034",
+        "commented_code": "@@ -26,11 +26,20 @@ on:\n jobs:\n   run:\n     if: github.repository == 'moby/moby'\n-    uses: crazy-max/.github/.github/workflows/zizmor.yml@f91220cba053bd54299ba645a599ee8ed436f222 # v1.11.0\n+    runs-on: ubuntu-slim",
+        "comment_created_at": "2026-11-25T15:10:49+00:00",
+        "comment_author": "thaJeztah",
+        "comment_body": "Yeah, I thought they were faster to spin up, and possibly less rate-limited.\n\nUpdated to use ubuntu-26.04",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "3482332674",
+    "pr_number": 52962,
+    "pr_file": ".github/workflows/.vm.yml",
+    "created_at": "2026-06-26T15:17:33+00:00",
+    "commented_code": "-\n         name: Start the guest VM\n         run: |\n+          set -eux -o pipefail\n+          host_memory_gib=$(awk '/MemTotal/ { print int($2 / 1024 / 1024) }' /proc/meminfo)\n+          lima_memory=$((host_memory_gib - 1))",
+    "repo_full_name": "moby/moby",
+    "discussion_comments": [
+      {
+        "comment_id": "3482332674",
+        "repo_full_name": "moby/moby",
+        "pr_number": 52962,
+        "pr_file": ".github/workflows/.vm.yml",
+        "discussion_id": "3482332674",
+        "commented_code": "@@ -55,11 +55,16 @@ jobs:\n       -\n         name: Start the guest VM\n         run: |\n+          set -eux -o pipefail\n+          host_memory_gib=$(awk '/MemTotal/ { print int($2 / 1024 / 1024) }' /proc/meminfo)\n+          lima_memory=$((host_memory_gib - 1))",
+        "comment_created_at": "2026-06-26T15:17:33+00:00",
+        "comment_author": "AkihiroSuda",
+        "comment_body": "1 GiB might be too small to be dedicated for the host?\n\n\n```suggestion\n          lima_memory=$((host_memory_gib - 2))\n```",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "3482460248",
+        "repo_full_name": "moby/moby",
+        "pr_number": 52962,
+        "pr_file": ".github/workflows/.vm.yml",
+        "discussion_id": "3482332674",
+        "commented_code": "@@ -55,11 +55,16 @@ jobs:\n       -\n         name: Start the guest VM\n         run: |\n+          set -eux -o pipefail\n+          host_memory_gib=$(awk '/MemTotal/ { print int($2 / 1024 / 1024) }' /proc/meminfo)\n+          lima_memory=$((host_memory_gib - 1))",
+        "comment_created_at": "2026-06-26T15:34:43+00:00",
+        "comment_author": "vvoland",
+        "comment_body": "Seems to work",
+        "pr_file_module": null
+      }
+    ]
+  }
+]

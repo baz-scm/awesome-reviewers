@@ -1,0 +1,196 @@
+[
+  {
+    "discussion_id": "4524693496",
+    "pr_number": 54168,
+    "pr_file": "daemon/internal/jobs/cron.go",
+    "created_at": "2026-11-10T12:12:44+00:00",
+    "commented_code": "continue\n \t\t}\n \t\tif s.hours&(1<<uint(t.Hour())) == 0 {\n-\t\t\t// Advance in absolute time rather than by rebuilding wall-clock\n-\t\t\t// components: across a fall-back transition the rebuilt time is\n-\t\t\t// ambiguous and Go may resolve it to the second occurrence,\n-\t\t\t// skipping the first one; the absolute walk visits both in real\n-\t\t\t// order and the fields are re-checked on every loop anyway.\n-\t\t\tt = t.Add(time.Duration(60-t.Minute()) * time.Minute)\n+\t\t\tt = hourJump(t)\n \t\t\tcontinue\n \t\t}\n \t\tif s.minutes&(1<<uint(t.Minute())) == 0 {\n \t\t\tt = t.Add(time.Minute)\n \t\t\tcontinue\n \t\t}\n \t\t// The first pass through a fall-back day's repeated hour already\n-\t\t// matched this wall-clock time, so it fires only once.\n-\t\tif end, repeated := repeatedWallClock(t); repeated {\n-\t\t\tt = end\n-\t\t\tcontinue\n+\t\t// matched this wall-clock time, so a fixed-time schedule fires only\n+\t\t// once; a wildcard schedule follows the wall clock and fires again.\n+\t\tif !s.wildcard {\n+\t\t\tif end, repeated := repeatedWallClock(t); repeated {\n+\t\t\t\tt = end\n+\t\t\t\tcontinue\n+\t\t\t}\n \t\t}\n \t\treturn t, true\n \t}\n \treturn time.Time{}, false\n }\n \n+// hourJump advances t to the next hour boundary in absolute time rather than\n+// by rebuilding wall-clock components: across a fall-back transition the\n+// rebuilt time is ambiguous and Go may resolve it to the second occurrence,\n+// skipping the first one; the absolute walk visits both in real order and the\n+// fields are re-checked on every loop anyway.\n+//\n+// The jump is capped at the zone transition when one comes first: a\n+// transition inside the hour moves the wall clock, so a full hour in absolute\n+// time can overshoot wall-clock times that exist. In Pacific/Chatham the\n+// clock jumps from 02:45 to 03:45, and an hour from 02:00 lands on 04:00,\n+// past the day's only 03:45-03:59 span.\n+func hourJump(t time.Time) time.Time {\n+\tnext := t.Add(time.Duration(60-t.Minute()) * time.Minute)\n+\tif _, end := t.ZoneBounds(); !end.IsZero() && end.Before(next) {",
+    "repo_full_name": "moby/moby",
+    "discussion_comments": [
+      {
+        "comment_id": "4524693496",
+        "repo_full_name": "moby/moby",
+        "pr_number": 54168,
+        "pr_file": "daemon/internal/jobs/cron.go",
+        "discussion_id": "4524693496",
+        "commented_code": "@@ -175,29 +190,46 @@ func (s *cronSchedule) next(after time.Time, loc *time.Location) (time.Time, boo\n \t\t\tcontinue\n \t\t}\n \t\tif s.hours&(1<<uint(t.Hour())) == 0 {\n-\t\t\t// Advance in absolute time rather than by rebuilding wall-clock\n-\t\t\t// components: across a fall-back transition the rebuilt time is\n-\t\t\t// ambiguous and Go may resolve it to the second occurrence,\n-\t\t\t// skipping the first one; the absolute walk visits both in real\n-\t\t\t// order and the fields are re-checked on every loop anyway.\n-\t\t\tt = t.Add(time.Duration(60-t.Minute()) * time.Minute)\n+\t\t\tt = hourJump(t)\n \t\t\tcontinue\n \t\t}\n \t\tif s.minutes&(1<<uint(t.Minute())) == 0 {\n \t\t\tt = t.Add(time.Minute)\n \t\t\tcontinue\n \t\t}\n \t\t// The first pass through a fall-back day's repeated hour already\n-\t\t// matched this wall-clock time, so it fires only once.\n-\t\tif end, repeated := repeatedWallClock(t); repeated {\n-\t\t\tt = end\n-\t\t\tcontinue\n+\t\t// matched this wall-clock time, so a fixed-time schedule fires only\n+\t\t// once; a wildcard schedule follows the wall clock and fires again.\n+\t\tif !s.wildcard {\n+\t\t\tif end, repeated := repeatedWallClock(t); repeated {\n+\t\t\t\tt = end\n+\t\t\t\tcontinue\n+\t\t\t}\n \t\t}\n \t\treturn t, true\n \t}\n \treturn time.Time{}, false\n }\n \n+// hourJump advances t to the next hour boundary in absolute time rather than\n+// by rebuilding wall-clock components: across a fall-back transition the\n+// rebuilt time is ambiguous and Go may resolve it to the second occurrence,\n+// skipping the first one; the absolute walk visits both in real order and the\n+// fields are re-checked on every loop anyway.\n+//\n+// The jump is capped at the zone transition when one comes first: a\n+// transition inside the hour moves the wall clock, so a full hour in absolute\n+// time can overshoot wall-clock times that exist. In Pacific/Chatham the\n+// clock jumps from 02:45 to 03:45, and an hour from 02:00 lands on 04:00,\n+// past the day's only 03:45-03:59 span.\n+func hourJump(t time.Time) time.Time {\n+\tnext := t.Add(time.Duration(60-t.Minute()) * time.Minute)\n+\tif _, end := t.ZoneBounds(); !end.IsZero() && end.Before(next) {",
+        "comment_created_at": "2026-11-10T12:12:44+00:00",
+        "comment_author": "vvoland",
+        "comment_body": "```suggestion\r\n\tif _, end := t.ZoneBounds(); !end.IsZero() && end.After(t) && end.Before(next) {\r\n```\r\n\r\nOtherwise we will end up with an infinite loop on timezone transitions by 1h.\r\nExample:\r\n```\r\nnow=01:00\r\nnext=02:00\r\nend=01:00\r\n```\r\n\r\nZone end is before 02:00, so jump to 01:00, and so on",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "4525553080",
+        "repo_full_name": "moby/moby",
+        "pr_number": 54168,
+        "pr_file": "daemon/internal/jobs/cron.go",
+        "discussion_id": "4524693496",
+        "commented_code": "@@ -175,29 +190,46 @@ func (s *cronSchedule) next(after time.Time, loc *time.Location) (time.Time, boo\n \t\t\tcontinue\n \t\t}\n \t\tif s.hours&(1<<uint(t.Hour())) == 0 {\n-\t\t\t// Advance in absolute time rather than by rebuilding wall-clock\n-\t\t\t// components: across a fall-back transition the rebuilt time is\n-\t\t\t// ambiguous and Go may resolve it to the second occurrence,\n-\t\t\t// skipping the first one; the absolute walk visits both in real\n-\t\t\t// order and the fields are re-checked on every loop anyway.\n-\t\t\tt = t.Add(time.Duration(60-t.Minute()) * time.Minute)\n+\t\t\tt = hourJump(t)\n \t\t\tcontinue\n \t\t}\n \t\tif s.minutes&(1<<uint(t.Minute())) == 0 {\n \t\t\tt = t.Add(time.Minute)\n \t\t\tcontinue\n \t\t}\n \t\t// The first pass through a fall-back day's repeated hour already\n-\t\t// matched this wall-clock time, so it fires only once.\n-\t\tif end, repeated := repeatedWallClock(t); repeated {\n-\t\t\tt = end\n-\t\t\tcontinue\n+\t\t// matched this wall-clock time, so a fixed-time schedule fires only\n+\t\t// once; a wildcard schedule follows the wall clock and fires again.\n+\t\tif !s.wildcard {\n+\t\t\tif end, repeated := repeatedWallClock(t); repeated {\n+\t\t\t\tt = end\n+\t\t\t\tcontinue\n+\t\t\t}\n \t\t}\n \t\treturn t, true\n \t}\n \treturn time.Time{}, false\n }\n \n+// hourJump advances t to the next hour boundary in absolute time rather than\n+// by rebuilding wall-clock components: across a fall-back transition the\n+// rebuilt time is ambiguous and Go may resolve it to the second occurrence,\n+// skipping the first one; the absolute walk visits both in real order and the\n+// fields are re-checked on every loop anyway.\n+//\n+// The jump is capped at the zone transition when one comes first: a\n+// transition inside the hour moves the wall clock, so a full hour in absolute\n+// time can overshoot wall-clock times that exist. In Pacific/Chatham the\n+// clock jumps from 02:45 to 03:45, and an hour from 02:00 lands on 04:00,\n+// past the day's only 03:45-03:59 span.\n+func hourJump(t time.Time) time.Time {\n+\tnext := t.Add(time.Duration(60-t.Minute()) * time.Minute)\n+\tif _, end := t.ZoneBounds(); !end.IsZero() && end.Before(next) {",
+        "comment_created_at": "2026-11-10T13:42:14+00:00",
+        "comment_author": "glours",
+        "comment_body": "Fixed",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "3395188342",
+    "pr_number": 52818,
+    "pr_file": "daemon/libnetwork/portallocator/portallocator_linux.go",
+    "created_at": "2026-06-11T10:39:57+00:00",
+    "commented_code": "}\n \treturn start, end, nil\n }\n+\n+// getReservedPorts returns the ports the kernel excludes from automatic\n+// assignment, read from /proc/sys/net/ipv4/ip_local_reserved_ports\n+// (e.g. \"8080,9148\" or \"30000-32767\").\n+func getReservedPorts() (map[int]struct{}, error) {\n+\tconst reservedPortsKernelParam = \"/proc/sys/net/ipv4/ip_local_reserved_ports\"\n+\tdata, err := os.ReadFile(reservedPortsKernelParam)\n+\tif err != nil {\n+\t\treturn nil, err\n+\t}\n+\treserved, err := parseReservedPorts(string(data))\n+\tif err != nil {\n+\t\treturn nil, fmt.Errorf(\"port allocator - failed to parse system reserved ports from %s: %v\", reservedPortsKernelParam, err)\n+\t}\n+\treturn reserved, nil\n+}\n+\n+// parseReservedPorts parses a port list in the kernel format, a\n+// comma-separated list of single ports (\"1080\") and port ranges\n+// (\"30000-32767\").\n+func parseReservedPorts(list string) (map[int]struct{}, error) {\n+\tlist = strings.TrimSpace(list)\n+\tif list == \"\" {\n+\t\treturn nil, nil\n+\t}\n+\treserved := map[int]struct{}{}\n+\tfor _, entry := range strings.Split(list, \",\") {\n+\t\tfirst, last, isRange := strings.Cut(entry, \"-\")\n+\t\tstart, err := strconv.Atoi(first)\n+\t\tif err != nil {\n+\t\t\treturn nil, fmt.Errorf(\"invalid port %q: %v\", entry, err)\n+\t\t}\n+\t\tend := start\n+\t\tif isRange {\n+\t\t\tend, err = strconv.Atoi(last)\n+\t\t\tif err != nil {\n+\t\t\t\treturn nil, fmt.Errorf(\"invalid port range %q: %v\", entry, err)\n+\t\t\t}\n+\t\t\tif end < start {\n+\t\t\t\treturn nil, fmt.Errorf(\"invalid port range %q\", entry)\n+\t\t\t}\n+\t\t}\n+\t\tfor port := start; port <= end; port++ {\n+\t\t\treserved[port] = struct{}{}",
+    "repo_full_name": "moby/moby",
+    "discussion_comments": [
+      {
+        "comment_id": "3395188342",
+        "repo_full_name": "moby/moby",
+        "pr_number": 52818,
+        "pr_file": "daemon/libnetwork/portallocator/portallocator_linux.go",
+        "discussion_id": "3395188342",
+        "commented_code": "@@ -23,3 +25,51 @@ func getDynamicPortRange() (start int, end int, _ error) {\n \t}\n \treturn start, end, nil\n }\n+\n+// getReservedPorts returns the ports the kernel excludes from automatic\n+// assignment, read from /proc/sys/net/ipv4/ip_local_reserved_ports\n+// (e.g. \"8080,9148\" or \"30000-32767\").\n+func getReservedPorts() (map[int]struct{}, error) {\n+\tconst reservedPortsKernelParam = \"/proc/sys/net/ipv4/ip_local_reserved_ports\"\n+\tdata, err := os.ReadFile(reservedPortsKernelParam)\n+\tif err != nil {\n+\t\treturn nil, err\n+\t}\n+\treserved, err := parseReservedPorts(string(data))\n+\tif err != nil {\n+\t\treturn nil, fmt.Errorf(\"port allocator - failed to parse system reserved ports from %s: %v\", reservedPortsKernelParam, err)\n+\t}\n+\treturn reserved, nil\n+}\n+\n+// parseReservedPorts parses a port list in the kernel format, a\n+// comma-separated list of single ports (\"1080\") and port ranges\n+// (\"30000-32767\").\n+func parseReservedPorts(list string) (map[int]struct{}, error) {\n+\tlist = strings.TrimSpace(list)\n+\tif list == \"\" {\n+\t\treturn nil, nil\n+\t}\n+\treserved := map[int]struct{}{}\n+\tfor _, entry := range strings.Split(list, \",\") {\n+\t\tfirst, last, isRange := strings.Cut(entry, \"-\")\n+\t\tstart, err := strconv.Atoi(first)\n+\t\tif err != nil {\n+\t\t\treturn nil, fmt.Errorf(\"invalid port %q: %v\", entry, err)\n+\t\t}\n+\t\tend := start\n+\t\tif isRange {\n+\t\t\tend, err = strconv.Atoi(last)\n+\t\t\tif err != nil {\n+\t\t\t\treturn nil, fmt.Errorf(\"invalid port range %q: %v\", entry, err)\n+\t\t\t}\n+\t\t\tif end < start {\n+\t\t\t\treturn nil, fmt.Errorf(\"invalid port range %q\", entry)\n+\t\t\t}\n+\t\t}\n+\t\tfor port := start; port <= end; port++ {\n+\t\t\treserved[port] = struct{}{}",
+        "comment_created_at": "2026-06-11T10:39:57+00:00",
+        "comment_author": "thaJeztah",
+        "comment_body": "Probably not worth optimising, unless others think it's good; we could use a bitset for this, instead of allocating a map. I doubt there's gonna be many situations where it contains a large port-range, (and with the other comments addressed to limit it within the ephemeral port range even more).\r\n\r\nIf we _DO_ want to do that, it could look something like (quick vibe-coded) below;\r\n\r\n```go\r\ntype reservedPorts [65536 / 64]uint64\r\n\r\nfunc (r *reservedPorts) set(port int) {\r\n\tr[port/64] |= 1 << uint(port%64)\r\n}\r\n\r\nfunc (r *reservedPorts) has(port int) bool {\r\n\treturn r[port/64]&(1<<uint(port%64)) != 0\r\n}\r\n\r\nfunc parseReservedPorts(list string, begin, end int) (*reservedPorts, error) {\r\n\tlist = strings.TrimSpace(list)\r\n\tif list == \"\" {\r\n\t\treturn nil, nil\r\n\t}\r\n\r\n\tvar reserved reservedPorts\r\n\tfor entry := range strings.SplitSeq(list, \",\") {\r\n\t\tentry = strings.TrimSpace(entry)\r\n\r\n\t\tfirst, last, isRange := strings.Cut(entry, \"-\")\r\n\t\tstart, err := strconv.ParseUint(first, 10, 16)\r\n\t\tif err != nil {\r\n\t\t\treturn nil, errors.New(\"invalid port \" + strconv.Quote(entry) + \": \" + err.Error())\r\n\t\t}\r\n\r\n\t\tstop := start\r\n\t\tif isRange {\r\n\t\t\tstop, err = strconv.ParseUint(last, 10, 16)\r\n\t\t\tif err != nil {\r\n\t\t\t\treturn nil, errors.New(\"invalid port range \" + strconv.Quote(entry) + \": \" + err.Error())\r\n\t\t\t}\r\n\t\t\tif stop < start {\r\n\t\t\t\treturn nil, errors.New(\"invalid port range \" + strconv.Quote(entry))\r\n\t\t\t}\r\n\t\t}\r\n\r\n\t\tfor port := max(int(start), begin); port <= min(int(stop), end); port++ {\r\n\t\t\treserved.set(port)\r\n\t\t}\r\n\t}\r\n\r\n\treturn &reserved, nil\r\n}\r\n```\r\n\r\nOh, and the check would be;\r\n\r\n```go\r\nif skipReserved && p.reserved != nil && p.reserved.has(port) {\r\n\tcontinue\r\n}\r\n```\r\n\r\n\r\n",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "3401573969",
+        "repo_full_name": "moby/moby",
+        "pr_number": 52818,
+        "pr_file": "daemon/libnetwork/portallocator/portallocator_linux.go",
+        "discussion_id": "3395188342",
+        "commented_code": "@@ -23,3 +25,51 @@ func getDynamicPortRange() (start int, end int, _ error) {\n \t}\n \treturn start, end, nil\n }\n+\n+// getReservedPorts returns the ports the kernel excludes from automatic\n+// assignment, read from /proc/sys/net/ipv4/ip_local_reserved_ports\n+// (e.g. \"8080,9148\" or \"30000-32767\").\n+func getReservedPorts() (map[int]struct{}, error) {\n+\tconst reservedPortsKernelParam = \"/proc/sys/net/ipv4/ip_local_reserved_ports\"\n+\tdata, err := os.ReadFile(reservedPortsKernelParam)\n+\tif err != nil {\n+\t\treturn nil, err\n+\t}\n+\treserved, err := parseReservedPorts(string(data))\n+\tif err != nil {\n+\t\treturn nil, fmt.Errorf(\"port allocator - failed to parse system reserved ports from %s: %v\", reservedPortsKernelParam, err)\n+\t}\n+\treturn reserved, nil\n+}\n+\n+// parseReservedPorts parses a port list in the kernel format, a\n+// comma-separated list of single ports (\"1080\") and port ranges\n+// (\"30000-32767\").\n+func parseReservedPorts(list string) (map[int]struct{}, error) {\n+\tlist = strings.TrimSpace(list)\n+\tif list == \"\" {\n+\t\treturn nil, nil\n+\t}\n+\treserved := map[int]struct{}{}\n+\tfor _, entry := range strings.Split(list, \",\") {\n+\t\tfirst, last, isRange := strings.Cut(entry, \"-\")\n+\t\tstart, err := strconv.Atoi(first)\n+\t\tif err != nil {\n+\t\t\treturn nil, fmt.Errorf(\"invalid port %q: %v\", entry, err)\n+\t\t}\n+\t\tend := start\n+\t\tif isRange {\n+\t\t\tend, err = strconv.Atoi(last)\n+\t\t\tif err != nil {\n+\t\t\t\treturn nil, fmt.Errorf(\"invalid port range %q: %v\", entry, err)\n+\t\t\t}\n+\t\t\tif end < start {\n+\t\t\t\treturn nil, fmt.Errorf(\"invalid port range %q\", entry)\n+\t\t\t}\n+\t\t}\n+\t\tfor port := start; port <= end; port++ {\n+\t\t\treserved[port] = struct{}{}",
+        "comment_created_at": "2026-06-12T07:41:19+00:00",
+        "comment_author": "mat007",
+        "comment_body": "I haven\u2019t addressed this, but happy to switch to a bitset if needed.",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "3402510798",
+        "repo_full_name": "moby/moby",
+        "pr_number": 52818,
+        "pr_file": "daemon/libnetwork/portallocator/portallocator_linux.go",
+        "discussion_id": "3395188342",
+        "commented_code": "@@ -23,3 +25,51 @@ func getDynamicPortRange() (start int, end int, _ error) {\n \t}\n \treturn start, end, nil\n }\n+\n+// getReservedPorts returns the ports the kernel excludes from automatic\n+// assignment, read from /proc/sys/net/ipv4/ip_local_reserved_ports\n+// (e.g. \"8080,9148\" or \"30000-32767\").\n+func getReservedPorts() (map[int]struct{}, error) {\n+\tconst reservedPortsKernelParam = \"/proc/sys/net/ipv4/ip_local_reserved_ports\"\n+\tdata, err := os.ReadFile(reservedPortsKernelParam)\n+\tif err != nil {\n+\t\treturn nil, err\n+\t}\n+\treserved, err := parseReservedPorts(string(data))\n+\tif err != nil {\n+\t\treturn nil, fmt.Errorf(\"port allocator - failed to parse system reserved ports from %s: %v\", reservedPortsKernelParam, err)\n+\t}\n+\treturn reserved, nil\n+}\n+\n+// parseReservedPorts parses a port list in the kernel format, a\n+// comma-separated list of single ports (\"1080\") and port ranges\n+// (\"30000-32767\").\n+func parseReservedPorts(list string) (map[int]struct{}, error) {\n+\tlist = strings.TrimSpace(list)\n+\tif list == \"\" {\n+\t\treturn nil, nil\n+\t}\n+\treserved := map[int]struct{}{}\n+\tfor _, entry := range strings.Split(list, \",\") {\n+\t\tfirst, last, isRange := strings.Cut(entry, \"-\")\n+\t\tstart, err := strconv.Atoi(first)\n+\t\tif err != nil {\n+\t\t\treturn nil, fmt.Errorf(\"invalid port %q: %v\", entry, err)\n+\t\t}\n+\t\tend := start\n+\t\tif isRange {\n+\t\t\tend, err = strconv.Atoi(last)\n+\t\t\tif err != nil {\n+\t\t\t\treturn nil, fmt.Errorf(\"invalid port range %q: %v\", entry, err)\n+\t\t\t}\n+\t\t\tif end < start {\n+\t\t\t\treturn nil, fmt.Errorf(\"invalid port range %q\", entry)\n+\t\t\t}\n+\t\t}\n+\t\tfor port := start; port <= end; port++ {\n+\t\t\treserved[port] = struct{}{}",
+        "comment_created_at": "2026-06-12T10:16:39+00:00",
+        "comment_author": "thaJeztah",
+        "comment_body": "> I haven\u2019t addressed this, but happy to switch to a bitset if needed.\r\n\r\nCurrent implementation looks perfectly fine for now. We can do some benchmarking and see if optimisations can be made, but it's all internal, so no urgency to boil the ocean.\r\n\r\n",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "688170033",
+    "pr_number": 42676,
+    "pr_file": "pkg/fileutils/fileutils.go",
+    "created_at": "2021-08-13T00:36:01+00:00",
+    "commented_code": "return pm, nil\n }\n \n-// Matches matches path against all the patterns. Matches is not safe to be\n-// called concurrently\n+// Matches returns true if \"file\" matches any of the patterns",
+    "repo_full_name": "moby/moby",
+    "discussion_comments": [
+      {
+        "comment_id": "688170033",
+        "repo_full_name": "moby/moby",
+        "pr_number": 42676,
+        "pr_file": "pkg/fileutils/fileutils.go",
+        "discussion_id": "688170033",
+        "commented_code": "@@ -55,19 +55,24 @@ func NewPatternMatcher(patterns []string) (*PatternMatcher, error) {\n \treturn pm, nil\n }\n \n-// Matches matches path against all the patterns. Matches is not safe to be\n-// called concurrently\n+// Matches returns true if \"file\" matches any of the patterns",
+        "comment_created_at": "2021-08-13T00:36:01+00:00",
+        "comment_author": "tonistiigi",
+        "comment_body": "Could we rename this and remove the `range`  loop. So all callers need to update and choose if they don't need to match parents or if they track the parents on the caller side.",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "688173773",
+        "repo_full_name": "moby/moby",
+        "pr_number": 42676,
+        "pr_file": "pkg/fileutils/fileutils.go",
+        "discussion_id": "688170033",
+        "commented_code": "@@ -55,19 +55,24 @@ func NewPatternMatcher(patterns []string) (*PatternMatcher, error) {\n \treturn pm, nil\n }\n \n-// Matches matches path against all the patterns. Matches is not safe to be\n-// called concurrently\n+// Matches returns true if \"file\" matches any of the patterns",
+        "comment_created_at": "2021-08-13T00:49:37+00:00",
+        "comment_author": "aaronlehmann",
+        "comment_body": "What's the use case for not matching parent dirs? I think that would give incorrect behavior with a number of patterns. Are there cases where we know in advance we wouldn't encounter such patterns?\r\n\r\nRemoving `Matches` would complicate code that isn't doing a walk. For example, `removeDockerfile` currently uses `Matches`, and it would need similar logic to the loop in `Matches`. Even `TarWithOptions`, which I modified to use `MatchesUsingParentResult`, uses `Matches` as a convenience on the first file/dir it encounters matching the current `include` prefix.",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "688175926",
+        "repo_full_name": "moby/moby",
+        "pr_number": 42676,
+        "pr_file": "pkg/fileutils/fileutils.go",
+        "discussion_id": "688170033",
+        "commented_code": "@@ -55,19 +55,24 @@ func NewPatternMatcher(patterns []string) (*PatternMatcher, error) {\n \treturn pm, nil\n }\n \n-// Matches matches path against all the patterns. Matches is not safe to be\n-// called concurrently\n+// Matches returns true if \"file\" matches any of the patterns",
+        "comment_created_at": "2021-08-13T00:57:48+00:00",
+        "comment_author": "tonistiigi",
+        "comment_body": "I think it is unexpected that this function now has `m*n` complexity and this would make it sure it doesn't go unnoticed. If you think there are cases that need parent matches but would still prefer to use `Matches` (eg. they only call a single file anyway) maybe leave it as is but rename to `MatchesOrAnyParentMatches`.",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "688179669",
+        "repo_full_name": "moby/moby",
+        "pr_number": 42676,
+        "pr_file": "pkg/fileutils/fileutils.go",
+        "discussion_id": "688170033",
+        "commented_code": "@@ -55,19 +55,24 @@ func NewPatternMatcher(patterns []string) (*PatternMatcher, error) {\n \treturn pm, nil\n }\n \n-// Matches matches path against all the patterns. Matches is not safe to be\n-// called concurrently\n+// Matches returns true if \"file\" matches any of the patterns",
+        "comment_created_at": "2021-08-13T01:10:38+00:00",
+        "comment_author": "aaronlehmann",
+        "comment_body": "Renamed it. I kept the original (buggy) implementation as well because some vendored code calls it. We can remove it as a second step.",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "3181807688",
+    "pr_number": 52482,
+    "pr_file": "daemon/containerd/image_list.go",
+    "created_at": "2026-05-04T13:19:01+00:00",
+    "commented_code": "var (\n \t\tsummaries = make([]imagetypes.Summary, 0, len(imgs))\n \t\troot      []*[]digest.Digest\n+\t\tcontent   []*[]ocispec.Descriptor\n \t\tlayers    map[digest.Digest]int\n+\t\tblobs     map[digest.Digest]int\n \t)\n \tif opts.SharedSize {\n \t\troot = make([]*[]digest.Digest, 0, len(imgs))\n+\t\tcontent = make([]*[]ocispec.Descriptor, 0, len(imgs))",
+    "repo_full_name": "moby/moby",
+    "discussion_comments": [
+      {
+        "comment_id": "3181807688",
+        "repo_full_name": "moby/moby",
+        "pr_number": 52482,
+        "pr_file": "daemon/containerd/image_list.go",
+        "discussion_id": "3181807688",
+        "commented_code": "@@ -153,11 +153,15 @@ func (i *ImageService) Images(ctx context.Context, opts imagebackend.ListOptions\n \tvar (\n \t\tsummaries = make([]imagetypes.Summary, 0, len(imgs))\n \t\troot      []*[]digest.Digest\n+\t\tcontent   []*[]ocispec.Descriptor\n \t\tlayers    map[digest.Digest]int\n+\t\tblobs     map[digest.Digest]int\n \t)\n \tif opts.SharedSize {\n \t\troot = make([]*[]digest.Digest, 0, len(imgs))\n+\t\tcontent = make([]*[]ocispec.Descriptor, 0, len(imgs))",
+        "comment_created_at": "2026-05-04T13:19:01+00:00",
+        "comment_author": "thaJeztah",
+        "comment_body": "Perhaps we should consider defining a type to collect both; currently we need to make sure both have the same length (and indexes), but these are per image, so perhaps a wrapper struct to collect both;\n\n```go\ntype sharedSizeData struct {\n\tchainIDs []digest.Digest\n\tcontent  []ocispec.Descriptor\n}\n```\n\n",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "3186704061",
+        "repo_full_name": "moby/moby",
+        "pr_number": 52482,
+        "pr_file": "daemon/containerd/image_list.go",
+        "discussion_id": "3181807688",
+        "commented_code": "@@ -153,11 +153,15 @@ func (i *ImageService) Images(ctx context.Context, opts imagebackend.ListOptions\n \tvar (\n \t\tsummaries = make([]imagetypes.Summary, 0, len(imgs))\n \t\troot      []*[]digest.Digest\n+\t\tcontent   []*[]ocispec.Descriptor\n \t\tlayers    map[digest.Digest]int\n+\t\tblobs     map[digest.Digest]int\n \t)\n \tif opts.SharedSize {\n \t\troot = make([]*[]digest.Digest, 0, len(imgs))\n+\t\tcontent = make([]*[]ocispec.Descriptor, 0, len(imgs))",
+        "comment_created_at": "2026-05-05T07:27:07+00:00",
+        "comment_author": "minghangli-uni",
+        "comment_body": "Good point and thanks @thaJeztah for your suggestion. I've addressed it in [c8a3fd1](https://github.com/moby/moby/pull/52482/commits/c8a3fd18a7b514ba7761ab9fc696aaa65fbcfb79)",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "3431951743",
+    "pr_number": 52905,
+    "pr_file": "daemon/containerd/image_prune.go",
+    "created_at": "2026-06-17T22:58:22+00:00",
+    "commented_code": "for _, img := range imagesToPrune {\n \t\tlog.G(ctx).WithField(\"image\", img).Debug(\"pruning image\")\n \n+\t\tsnapshotter := i.snapshotterService(i.snapshotter)\n+\t\tseenSnapshots := map[string]struct{}{}\n \t\tblobs := []ocispec.Descriptor{}\n+\t\tsnapshots := []snapshotUsage{}\n \n-\t\terr := i.walkPresentChildren(ctx, img.Target, func(_ context.Context, desc ocispec.Descriptor) error {\n+\t\terr := i.walkPresentChildren(ctx, img.Target, func(ctx context.Context, desc ocispec.Descriptor) error {\n \t\t\tblobs = append(blobs, desc)\n+\t\t\tif !c8dimages.IsConfigType(desc.MediaType) {\n+\t\t\t\treturn nil\n+\t\t\t}\n+\n+\t\t\tvar cfg dockerspec.DockerOCIImage\n+\t\t\tif err := readJSON(ctx, i.content, desc, &cfg); err != nil {\n+\t\t\t\tif cerrdefs.IsNotFound(err) {\n+\t\t\t\t\treturn nil\n+\t\t\t\t}\n+\t\t\t\treturn err\n+\t\t\t}\n+\n+\t\t\tfor _, chainID := range identity.ChainIDs(cfg.RootFS.DiffIDs) {\n+\t\t\t\tid := chainID.String()\n+\t\t\t\tif _, ok := seenSnapshots[id]; ok {\n+\t\t\t\t\tcontinue\n+\t\t\t\t}\n+\t\t\t\tseenSnapshots[id] = struct{}{}",
+    "repo_full_name": "moby/moby",
+    "discussion_comments": [
+      {
+        "comment_id": "3431951743",
+        "repo_full_name": "moby/moby",
+        "pr_number": 52905,
+        "pr_file": "daemon/containerd/image_prune.go",
+        "discussion_id": "3431951743",
+        "commented_code": "@@ -223,10 +230,40 @@ func (i *ImageService) pruneAll(ctx context.Context, imagesToPrune map[string]c8\n \tfor _, img := range imagesToPrune {\n \t\tlog.G(ctx).WithField(\"image\", img).Debug(\"pruning image\")\n \n+\t\tsnapshotter := i.snapshotterService(i.snapshotter)\n+\t\tseenSnapshots := map[string]struct{}{}\n \t\tblobs := []ocispec.Descriptor{}\n+\t\tsnapshots := []snapshotUsage{}\n \n-\t\terr := i.walkPresentChildren(ctx, img.Target, func(_ context.Context, desc ocispec.Descriptor) error {\n+\t\terr := i.walkPresentChildren(ctx, img.Target, func(ctx context.Context, desc ocispec.Descriptor) error {\n \t\t\tblobs = append(blobs, desc)\n+\t\t\tif !c8dimages.IsConfigType(desc.MediaType) {\n+\t\t\t\treturn nil\n+\t\t\t}\n+\n+\t\t\tvar cfg dockerspec.DockerOCIImage\n+\t\t\tif err := readJSON(ctx, i.content, desc, &cfg); err != nil {\n+\t\t\t\tif cerrdefs.IsNotFound(err) {\n+\t\t\t\t\treturn nil\n+\t\t\t\t}\n+\t\t\t\treturn err\n+\t\t\t}\n+\n+\t\t\tfor _, chainID := range identity.ChainIDs(cfg.RootFS.DiffIDs) {\n+\t\t\t\tid := chainID.String()\n+\t\t\t\tif _, ok := seenSnapshots[id]; ok {\n+\t\t\t\t\tcontinue\n+\t\t\t\t}\n+\t\t\t\tseenSnapshots[id] = struct{}{}",
+        "comment_created_at": "2026-06-17T22:58:22+00:00",
+        "comment_author": "thaJeztah",
+        "comment_body": "Could even repurpose the map for this, then we don't need the `snapshotUsage` type, and don't need a map _and_ a slice \ud83e\udd14;\n\n- change it to a `map[string]int` (id as key, size as value)\n- `0` (or `-1`) size means; \"seen\", but could be \"not found\"",
+        "pr_file_module": null
+      }
+    ]
+  }
+]

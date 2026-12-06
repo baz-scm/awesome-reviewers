@@ -1,0 +1,228 @@
+[
+  {
+    "discussion_id": "4809326477",
+    "pr_number": 15250,
+    "pr_file": "internal/authresolve/resolver.go",
+    "created_at": "2026-12-05T05:42:45+00:00",
+    "commented_code": "return mapped, true, nil, nil\n }\n \n+func hasExactStoredHostConfig(auth AuthProvider, exactHost string) bool {\n+\tif exactHost == \"\" {\n+\t\treturn false\n+\t}\n+\tif len(auth.UsersForHost(exactHost)) > 0 {\n+\t\treturn true\n+\t}\n+\tif slices.ContainsFunc(auth.Hosts(), func(h string) bool {\n+\t\treturn strings.EqualFold(h, exactHost)\n+\t}) {\n+\t\treturn true",
+    "repo_full_name": "cli/cli",
+    "discussion_comments": [
+      {
+        "comment_id": "4809363900",
+        "repo_full_name": "cli/cli",
+        "pr_number": 15250,
+        "pr_file": "internal/authresolve/resolver.go",
+        "discussion_id": "4809326477",
+        "commented_code": "@@ -503,6 +518,29 @@ func resolveCanonicalHost(ctx context.Context, auth AuthProvider, host string, s\n \treturn mapped, true, nil, nil\n }\n \n+func hasExactStoredHostConfig(auth AuthProvider, exactHost string) bool {\n+\tif exactHost == \"\" {\n+\t\treturn false\n+\t}\n+\tif len(auth.UsersForHost(exactHost)) > 0 {\n+\t\treturn true\n+\t}\n+\tif slices.ContainsFunc(auth.Hosts(), func(h string) bool {\n+\t\treturn strings.EqualFold(h, exactHost)\n+\t}) {\n+\t\treturn true",
+        "comment_created_at": "2026-12-05T05:42:45+00:00",
+        "comment_author": "BagToad",
+        "comment_body": "Accepted and fixed in [`7fcbda58d`](https://github.com/cli/cli/pull/15250/commits/7fcbda58d9cabbb1e38e9e2e3f518fe33c1a0723). Added `(*config.AuthConfig).PersistedHosts()` reading only `hosts:` keys persisted in `hosts.yml` (excluding ambient `GH_HOST`) and used it in both `internal/authresolve/resolver.go` and `pkg/cmd/auth/gitcredential/helper.go`, with regression tests for `GH_HOST=gist.github.com` and `GH_HOST=gist.corp.example`.",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "4808869489",
+    "pr_number": 15247,
+    "pr_file": "internal/featureflags/accounts.go",
+    "created_at": "2026-12-05T03:55:27+00:00",
+    "commented_code": "+package featureflags\n+\n+import (\n+\t\"cmp\"\n+\t\"errors\"\n+\t\"fmt\"\n+\t\"net/netip\"\n+\t\"net/url\"\n+\t\"os\"\n+\t\"slices\"\n+\t\"strings\"\n+\n+\t\"github.com/cli/cli/v2/internal/gh\"\n+\t\"github.com/cli/cli/v2/internal/ghinstance\"\n+\tghauth \"github.com/cli/go-gh/v2/pkg/auth\"\n+)\n+\n+// ServerURLEnvVar optionally overrides the base URL used for remote feature\n+// flag requests in development and testing. When set, cache writes are isolated\n+// in a separate override cache file.\n+const ServerURLEnvVar = \"GH_FEATURE_FLAG_SERVER_URL\"\n+\n+const rpcPath = \"/twirp/clientappsfe.identity.v1.ViewerAPI/GetFeatureFlags\"\n+\n+// IsSupportedHost reports whether host supports remote client-side feature flags.\n+// GitHub.com and GitHub Enterprise Cloud with data residency (*.ghe.com) are\n+// supported; GitHub Enterprise Server, localhost, and subdomains of github.com\n+// are excluded.\n+func IsSupportedHost(host string) bool {\n+\t_, ok := normalizeSupportedHost(host)\n+\treturn ok\n+}\n+\n+func normalizeSupportedHost(host string) (string, bool) {\n+\ttrimmed := strings.ToLower(strings.TrimSpace(host))\n+\tif !isValidDNSHostname(trimmed) {\n+\t\treturn \"\", false\n+\t}\n+\tif trimmed == ghinstance.Default() {\n+\t\treturn ghinstance.Default(), true\n+\t}\n+\tif ghauth.IsTenancy(trimmed) {\n+\t\ttenant, ok := ghinstance.TenantName(trimmed)\n+\t\tif !ok || !isValidDNSLabel(tenant) {\n+\t\t\treturn \"\", false\n+\t\t}\n+\t\treturn tenant + \".ghe.com\", true\n+\t}\n+\treturn \"\", false\n+}\n+\n+// isValidDNSHostname enforces strict RFC 1123 lowercase DNS hostname syntax so\n+// malformed strings containing paths, whitespace, control characters, or\n+// invalid labels cannot bypass suffix-based host checks.\n+func isValidDNSHostname(host string) bool {\n+\tif host == \"\" || len(host) > 253 {\n+\t\treturn false\n+\t}\n+\tlabels := strings.SplitSeq(host, \".\")\n+\tfor label := range labels {\n+\t\tif !isValidDNSLabel(label) {\n+\t\t\treturn false\n+\t\t}\n+\t}\n+\treturn true\n+}\n+\n+func isValidDNSLabel(label string) bool {\n+\tif len(label) == 0 || len(label) > 63 {\n+\t\treturn false\n+\t}\n+\tfor i := range len(label) {\n+\t\tc := label[i]\n+\t\tisAlphaNum := (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')\n+\t\tif isAlphaNum {\n+\t\t\tcontinue\n+\t\t}\n+\t\tif c == '-' && i > 0 && i < len(label)-1 {\n+\t\t\tcontinue\n+\t\t}\n+\t\treturn false\n+\t}\n+\treturn true\n+}\n+\n+// ValidateServerURL validates an override base URL and returns it without\n+// trailing slashes. Only absolute URLs without embedded credentials, query\n+// strings, or fragments are accepted. Non-loopback hosts require https; plain\n+// http is permitted only for loopback hosts (localhost, 127.0.0.0/8, ::1).\n+func ValidateServerURL(serverURL string) (string, error) {\n+\tbaseURL, err := url.Parse(serverURL)\n+\tif err != nil ||\n+\t\t(baseURL.Scheme != \"http\" && baseURL.Scheme != \"https\") ||\n+\t\tbaseURL.Hostname() == \"\" ||\n+\t\tbaseURL.User != nil ||\n+\t\tbaseURL.RawQuery != \"\" ||\n+\t\tbaseURL.ForceQuery ||\n+\t\tbaseURL.Fragment != \"\" {\n+\t\treturn \"\", errors.New(\"feature flag server URL must be an absolute HTTP(S) URL without credentials, query, or fragment\")\n+\t}\n+\tif baseURL.Scheme == \"http\" && !isLoopbackHost(baseURL.Hostname()) {\n+\t\treturn \"\", errors.New(\"feature flag server URL must use https for non-loopback hosts\")\n+\t}\n+\treturn strings.TrimRight(baseURL.String(), \"/\"), nil\n+}\n+\n+func isLoopbackHost(hostname string) bool {\n+\tif strings.EqualFold(hostname, \"localhost\") {\n+\t\treturn true\n+\t}\n+\taddr, err := netip.ParseAddr(hostname)\n+\treturn err == nil && addr.IsLoopback()\n+}\n+\n+// EndpointURL returns the Twirp GetFeatureFlags endpoint URL for host, or for\n+// serverURLOverride when provided.\n+func EndpointURL(host, serverURLOverride string) (string, error) {\n+\tif serverURLOverride != \"\" {\n+\t\tbase, err := ValidateServerURL(serverURLOverride)\n+\t\tif err != nil {\n+\t\t\treturn \"\", err\n+\t\t}\n+\t\treturn base + rpcPath, nil\n+\t}\n+\n+\tnormalized, ok := normalizeSupportedHost(host)\n+\tif !ok {\n+\t\treturn \"\", fmt.Errorf(\"host %q does not support remote feature flags\", host)\n+\t}\n+\tif normalized == ghinstance.Default() {\n+\t\treturn \"https://cafe.github.com\" + rpcPath, nil\n+\t}\n+\ttenant, _ := ghinstance.TenantName(normalized)\n+\treturn fmt.Sprintf(\"https://cafe.%s.ghe.com%s\", tenant, rpcPath), nil\n+}\n+\n+// IsCI reports whether the environment indicates a CI/CD execution context\n+// where remote feature flag lookups should be skipped.\n+func IsCI(lookupEnv func(string) (string, bool)) bool {\n+\tif lookupEnv == nil {\n+\t\tlookupEnv = os.LookupEnv\n+\t}\n+\tfor _, key := range []string{\"CI\", \"BUILD_NUMBER\", \"RUN_ID\"} {\n+\t\tif v, ok := lookupEnv(key); ok && v != \"\" {\n+\t\t\treturn true\n+\t\t}\n+\t}\n+\tif v, ok := lookupEnv(\"GITHUB_ACTIONS\"); ok && v == \"true\" {\n+\t\treturn true\n+\t}\n+\treturn false\n+}\n+\n+// HasActiveEnvToken reports whether an environment variable supplies a token\n+// for GitHub.com or tenancy hosts, which excludes active-account remote lookup.\n+func HasActiveEnvToken(lookupEnv func(string) (string, bool)) bool {\n+\tif lookupEnv == nil {\n+\t\tlookupEnv = os.LookupEnv\n+\t}\n+\tfor _, key := range []string{\"GH_TOKEN\", \"GITHUB_TOKEN\"} {\n+\t\tif v, ok := lookupEnv(key); ok && v != \"\" {\n+\t\t\treturn true\n+\t\t}\n+\t}\n+\treturn false\n+}\n+\n+// ResolvedAccounts describes eligible accounts discovered solely from in-memory\n+// configuration and environment variables, without touching the OS keyring.\n+type ResolvedAccounts struct {\n+\tActiveHost    string\n+\tActiveAccount *AccountKey\n+\tAnyAccounts   []AccountKey\n+\t// RawHosts maps each normalized AccountKey back to the exact hostname key\n+\t// stored in hosts.yml so background credential lookup matches non-normalized\n+\t// host entries as well as canonical ones.\n+\tRawHosts map[AccountKey]string\n+}\n+\n+// RawHostFor returns the original hosts.yml hostname key for acct, falling back\n+// to acct.Host when no separate raw host was recorded.\n+func (r ResolvedAccounts) RawHostFor(acct AccountKey) string {\n+\tif raw := r.RawHosts[acct]; raw != \"\" {\n+\t\treturn raw\n+\t}\n+\treturn acct.Host\n+}\n+\n+// ResolveAccounts discovers eligible GitHub.com and tenancy accounts from cfg\n+// without reading credentials from the OS keyring.\n+func ResolveAccounts(cfg gh.Config, lookupEnv func(string) (string, bool)) ResolvedAccounts {\n+\tif cfg == nil {\n+\t\treturn ResolvedAccounts{}\n+\t}\n+\tif lookupEnv == nil {\n+\t\tlookupEnv = os.LookupEnv\n+\t}\n+\n+\tauthCfg := cfg.Authentication()\n+\trawDefaultHost, _ := authCfg.DefaultHost()\n+\tactiveHost := strings.ToLower(strings.TrimSpace(rawDefaultHost))\n+\tif normalizedDefault, ok := normalizeSupportedHost(rawDefaultHost); ok {\n+\t\tactiveHost = normalizedDefault",
+    "repo_full_name": "cli/cli",
+    "discussion_comments": [
+      {
+        "comment_id": "4808909142",
+        "repo_full_name": "cli/cli",
+        "pr_number": 15247,
+        "pr_file": "internal/featureflags/accounts.go",
+        "discussion_id": "4808869489",
+        "commented_code": "@@ -0,0 +1,283 @@\n+package featureflags\n+\n+import (\n+\t\"cmp\"\n+\t\"errors\"\n+\t\"fmt\"\n+\t\"net/netip\"\n+\t\"net/url\"\n+\t\"os\"\n+\t\"slices\"\n+\t\"strings\"\n+\n+\t\"github.com/cli/cli/v2/internal/gh\"\n+\t\"github.com/cli/cli/v2/internal/ghinstance\"\n+\tghauth \"github.com/cli/go-gh/v2/pkg/auth\"\n+)\n+\n+// ServerURLEnvVar optionally overrides the base URL used for remote feature\n+// flag requests in development and testing. When set, cache writes are isolated\n+// in a separate override cache file.\n+const ServerURLEnvVar = \"GH_FEATURE_FLAG_SERVER_URL\"\n+\n+const rpcPath = \"/twirp/clientappsfe.identity.v1.ViewerAPI/GetFeatureFlags\"\n+\n+// IsSupportedHost reports whether host supports remote client-side feature flags.\n+// GitHub.com and GitHub Enterprise Cloud with data residency (*.ghe.com) are\n+// supported; GitHub Enterprise Server, localhost, and subdomains of github.com\n+// are excluded.\n+func IsSupportedHost(host string) bool {\n+\t_, ok := normalizeSupportedHost(host)\n+\treturn ok\n+}\n+\n+func normalizeSupportedHost(host string) (string, bool) {\n+\ttrimmed := strings.ToLower(strings.TrimSpace(host))\n+\tif !isValidDNSHostname(trimmed) {\n+\t\treturn \"\", false\n+\t}\n+\tif trimmed == ghinstance.Default() {\n+\t\treturn ghinstance.Default(), true\n+\t}\n+\tif ghauth.IsTenancy(trimmed) {\n+\t\ttenant, ok := ghinstance.TenantName(trimmed)\n+\t\tif !ok || !isValidDNSLabel(tenant) {\n+\t\t\treturn \"\", false\n+\t\t}\n+\t\treturn tenant + \".ghe.com\", true\n+\t}\n+\treturn \"\", false\n+}\n+\n+// isValidDNSHostname enforces strict RFC 1123 lowercase DNS hostname syntax so\n+// malformed strings containing paths, whitespace, control characters, or\n+// invalid labels cannot bypass suffix-based host checks.\n+func isValidDNSHostname(host string) bool {\n+\tif host == \"\" || len(host) > 253 {\n+\t\treturn false\n+\t}\n+\tlabels := strings.SplitSeq(host, \".\")\n+\tfor label := range labels {\n+\t\tif !isValidDNSLabel(label) {\n+\t\t\treturn false\n+\t\t}\n+\t}\n+\treturn true\n+}\n+\n+func isValidDNSLabel(label string) bool {\n+\tif len(label) == 0 || len(label) > 63 {\n+\t\treturn false\n+\t}\n+\tfor i := range len(label) {\n+\t\tc := label[i]\n+\t\tisAlphaNum := (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')\n+\t\tif isAlphaNum {\n+\t\t\tcontinue\n+\t\t}\n+\t\tif c == '-' && i > 0 && i < len(label)-1 {\n+\t\t\tcontinue\n+\t\t}\n+\t\treturn false\n+\t}\n+\treturn true\n+}\n+\n+// ValidateServerURL validates an override base URL and returns it without\n+// trailing slashes. Only absolute URLs without embedded credentials, query\n+// strings, or fragments are accepted. Non-loopback hosts require https; plain\n+// http is permitted only for loopback hosts (localhost, 127.0.0.0/8, ::1).\n+func ValidateServerURL(serverURL string) (string, error) {\n+\tbaseURL, err := url.Parse(serverURL)\n+\tif err != nil ||\n+\t\t(baseURL.Scheme != \"http\" && baseURL.Scheme != \"https\") ||\n+\t\tbaseURL.Hostname() == \"\" ||\n+\t\tbaseURL.User != nil ||\n+\t\tbaseURL.RawQuery != \"\" ||\n+\t\tbaseURL.ForceQuery ||\n+\t\tbaseURL.Fragment != \"\" {\n+\t\treturn \"\", errors.New(\"feature flag server URL must be an absolute HTTP(S) URL without credentials, query, or fragment\")\n+\t}\n+\tif baseURL.Scheme == \"http\" && !isLoopbackHost(baseURL.Hostname()) {\n+\t\treturn \"\", errors.New(\"feature flag server URL must use https for non-loopback hosts\")\n+\t}\n+\treturn strings.TrimRight(baseURL.String(), \"/\"), nil\n+}\n+\n+func isLoopbackHost(hostname string) bool {\n+\tif strings.EqualFold(hostname, \"localhost\") {\n+\t\treturn true\n+\t}\n+\taddr, err := netip.ParseAddr(hostname)\n+\treturn err == nil && addr.IsLoopback()\n+}\n+\n+// EndpointURL returns the Twirp GetFeatureFlags endpoint URL for host, or for\n+// serverURLOverride when provided.\n+func EndpointURL(host, serverURLOverride string) (string, error) {\n+\tif serverURLOverride != \"\" {\n+\t\tbase, err := ValidateServerURL(serverURLOverride)\n+\t\tif err != nil {\n+\t\t\treturn \"\", err\n+\t\t}\n+\t\treturn base + rpcPath, nil\n+\t}\n+\n+\tnormalized, ok := normalizeSupportedHost(host)\n+\tif !ok {\n+\t\treturn \"\", fmt.Errorf(\"host %q does not support remote feature flags\", host)\n+\t}\n+\tif normalized == ghinstance.Default() {\n+\t\treturn \"https://cafe.github.com\" + rpcPath, nil\n+\t}\n+\ttenant, _ := ghinstance.TenantName(normalized)\n+\treturn fmt.Sprintf(\"https://cafe.%s.ghe.com%s\", tenant, rpcPath), nil\n+}\n+\n+// IsCI reports whether the environment indicates a CI/CD execution context\n+// where remote feature flag lookups should be skipped.\n+func IsCI(lookupEnv func(string) (string, bool)) bool {\n+\tif lookupEnv == nil {\n+\t\tlookupEnv = os.LookupEnv\n+\t}\n+\tfor _, key := range []string{\"CI\", \"BUILD_NUMBER\", \"RUN_ID\"} {\n+\t\tif v, ok := lookupEnv(key); ok && v != \"\" {\n+\t\t\treturn true\n+\t\t}\n+\t}\n+\tif v, ok := lookupEnv(\"GITHUB_ACTIONS\"); ok && v == \"true\" {\n+\t\treturn true\n+\t}\n+\treturn false\n+}\n+\n+// HasActiveEnvToken reports whether an environment variable supplies a token\n+// for GitHub.com or tenancy hosts, which excludes active-account remote lookup.\n+func HasActiveEnvToken(lookupEnv func(string) (string, bool)) bool {\n+\tif lookupEnv == nil {\n+\t\tlookupEnv = os.LookupEnv\n+\t}\n+\tfor _, key := range []string{\"GH_TOKEN\", \"GITHUB_TOKEN\"} {\n+\t\tif v, ok := lookupEnv(key); ok && v != \"\" {\n+\t\t\treturn true\n+\t\t}\n+\t}\n+\treturn false\n+}\n+\n+// ResolvedAccounts describes eligible accounts discovered solely from in-memory\n+// configuration and environment variables, without touching the OS keyring.\n+type ResolvedAccounts struct {\n+\tActiveHost    string\n+\tActiveAccount *AccountKey\n+\tAnyAccounts   []AccountKey\n+\t// RawHosts maps each normalized AccountKey back to the exact hostname key\n+\t// stored in hosts.yml so background credential lookup matches non-normalized\n+\t// host entries as well as canonical ones.\n+\tRawHosts map[AccountKey]string\n+}\n+\n+// RawHostFor returns the original hosts.yml hostname key for acct, falling back\n+// to acct.Host when no separate raw host was recorded.\n+func (r ResolvedAccounts) RawHostFor(acct AccountKey) string {\n+\tif raw := r.RawHosts[acct]; raw != \"\" {\n+\t\treturn raw\n+\t}\n+\treturn acct.Host\n+}\n+\n+// ResolveAccounts discovers eligible GitHub.com and tenancy accounts from cfg\n+// without reading credentials from the OS keyring.\n+func ResolveAccounts(cfg gh.Config, lookupEnv func(string) (string, bool)) ResolvedAccounts {\n+\tif cfg == nil {\n+\t\treturn ResolvedAccounts{}\n+\t}\n+\tif lookupEnv == nil {\n+\t\tlookupEnv = os.LookupEnv\n+\t}\n+\n+\tauthCfg := cfg.Authentication()\n+\trawDefaultHost, _ := authCfg.DefaultHost()\n+\tactiveHost := strings.ToLower(strings.TrimSpace(rawDefaultHost))\n+\tif normalizedDefault, ok := normalizeSupportedHost(rawDefaultHost); ok {\n+\t\tactiveHost = normalizedDefault",
+        "comment_created_at": "2026-12-05T03:55:27+00:00",
+        "comment_author": "BagToad",
+        "comment_body": "Accepted and fixed in [`b721b6631`](https://github.com/cli/cli/pull/15247/commits/b721b6631ba590edb4dcfcf987d6348b3717155d). Preserved `ActiveConfigHost` alongside the normalized host so both `LoadFromCache` and `Refresh` look up host-level config overrides under the exact configured host key, with a regression test.",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "3879304156",
+    "pr_number": 14282,
+    "pr_file": "pkg/cmd/extension/manager.go",
+    "created_at": "2026-08-28T13:05:23+00:00",
+    "commented_code": "forwardArgs = append([]string{\"-c\", `command \"$@\"`, \"--\", exe}, forwardArgs...)\n \t\texternalCmd = m.newCommand(shExe, forwardArgs...)\n \t}\n-\t// Signal to the extension that it is being run by gh rather than standalone, so it can\n-\t// adjust things like usage strings.\n-\texternalCmd.Env = append(externalCmd.Environ(), \"GH_EXTENSION=1\")\n+\t// Tell the extension that gh dispatched it and provide a reliable path back to this executable.\n+\texternalCmd.Env = append(externalCmd.Environ(), \"GH_EXTENSION=1\", \"GH_PATH=\"+m.ghPath)",
+    "repo_full_name": "cli/cli",
+    "discussion_comments": [
+      {
+        "comment_id": "3880801146",
+        "repo_full_name": "cli/cli",
+        "pr_number": 14282,
+        "pr_file": "pkg/cmd/extension/manager.go",
+        "discussion_id": "3879304156",
+        "commented_code": "@@ -128,9 +130,8 @@ func (m *Manager) Dispatch(args []string, stdin io.Reader, stdout, stderr io.Wri\n \t\tforwardArgs = append([]string{\"-c\", `command \"$@\"`, \"--\", exe}, forwardArgs...)\n \t\texternalCmd = m.newCommand(shExe, forwardArgs...)\n \t}\n-\t// Signal to the extension that it is being run by gh rather than standalone, so it can\n-\t// adjust things like usage strings.\n-\texternalCmd.Env = append(externalCmd.Environ(), \"GH_EXTENSION=1\")\n+\t// Tell the extension that gh dispatched it and provide a reliable path back to this executable.\n+\texternalCmd.Env = append(externalCmd.Environ(), \"GH_EXTENSION=1\", \"GH_PATH=\"+m.ghPath)",
+        "comment_created_at": "2026-08-28T13:05:23+00:00",
+        "comment_author": "williammartin",
+        "comment_body": "Yeh I don't think that should be part of the contract, in fact I think `GH_EXTENSION` probably shouldn't be in the help environment either. Remove that.",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "3966570487",
+        "repo_full_name": "cli/cli",
+        "pr_number": 14282,
+        "pr_file": "pkg/cmd/extension/manager.go",
+        "discussion_id": "3879304156",
+        "commented_code": "@@ -128,9 +130,8 @@ func (m *Manager) Dispatch(args []string, stdin io.Reader, stdout, stderr io.Wri\n \t\tforwardArgs = append([]string{\"-c\", `command \"$@\"`, \"--\", exe}, forwardArgs...)\n \t\texternalCmd = m.newCommand(shExe, forwardArgs...)\n \t}\n-\t// Signal to the extension that it is being run by gh rather than standalone, so it can\n-\t// adjust things like usage strings.\n-\texternalCmd.Env = append(externalCmd.Environ(), \"GH_EXTENSION=1\")\n+\t// Tell the extension that gh dispatched it and provide a reliable path back to this executable.\n+\texternalCmd.Env = append(externalCmd.Environ(), \"GH_EXTENSION=1\", \"GH_PATH=\"+m.ghPath)",
+        "comment_created_at": "2026-09-09T09:04:22+00:00",
+        "comment_author": "williammartin",
+        "comment_body": "@copilot remove the GH_EXTENSION help text as above.",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "3967108306",
+    "pr_number": 14282,
+    "pr_file": "pkg/cmd/root/help_topic.go",
+    "created_at": "2026-09-09T10:05:14+00:00",
+    "commented_code": "When an extension is executed, gh checks for new versions for the executed extension once every 24 hours.\n \t\t\tIf a newer version was found, an upgrade notice is displayed on standard error.\n \n-\t\t\t%[1]sGH_EXTENSION%[1]s: set to %[1]s1%[1]s by gh when it invokes an extension, allowing an extension to",
+    "repo_full_name": "cli/cli",
+    "discussion_comments": [
+      {
+        "comment_id": "3967108306",
+        "repo_full_name": "cli/cli",
+        "pr_number": 14282,
+        "pr_file": "pkg/cmd/root/help_topic.go",
+        "discussion_id": "3967108306",
+        "commented_code": "@@ -99,9 +99,6 @@ var HelpTopics = []helpTopic{\n \t\t\tWhen an extension is executed, gh checks for new versions for the executed extension once every 24 hours.\n \t\t\tIf a newer version was found, an upgrade notice is displayed on standard error.\n \n-\t\t\t%[1]sGH_EXTENSION%[1]s: set to %[1]s1%[1]s by gh when it invokes an extension, allowing an extension to",
+        "comment_created_at": "2026-09-09T10:05:14+00:00",
+        "comment_author": "babakks",
+        "comment_body": "We keep the env var but we're hiding it from extensions as a part of the contract, which feels like not right, even if it's just docs.",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "3967182053",
+        "repo_full_name": "cli/cli",
+        "pr_number": 14282,
+        "pr_file": "pkg/cmd/root/help_topic.go",
+        "discussion_id": "3967108306",
+        "commented_code": "@@ -99,9 +99,6 @@ var HelpTopics = []helpTopic{\n \t\t\tWhen an extension is executed, gh checks for new versions for the executed extension once every 24 hours.\n \t\t\tIf a newer version was found, an upgrade notice is displayed on standard error.\n \n-\t\t\t%[1]sGH_EXTENSION%[1]s: set to %[1]s1%[1]s by gh when it invokes an extension, allowing an extension to",
+        "comment_created_at": "2026-09-09T10:13:32+00:00",
+        "comment_author": "williammartin",
+        "comment_body": "Up to this point, these env vars have represented ways to configure `gh`...but maybe you're right and we should just expand it to any env var that `gh` is involved with.",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "3967190142",
+        "repo_full_name": "cli/cli",
+        "pr_number": 14282,
+        "pr_file": "pkg/cmd/root/help_topic.go",
+        "discussion_id": "3967108306",
+        "commented_code": "@@ -99,9 +99,6 @@ var HelpTopics = []helpTopic{\n \t\t\tWhen an extension is executed, gh checks for new versions for the executed extension once every 24 hours.\n \t\t\tIf a newer version was found, an upgrade notice is displayed on standard error.\n \n-\t\t\t%[1]sGH_EXTENSION%[1]s: set to %[1]s1%[1]s by gh when it invokes an extension, allowing an extension to",
+        "comment_created_at": "2026-09-09T10:14:37+00:00",
+        "comment_author": "williammartin",
+        "comment_body": "@copilot bring back the help text for `GH_EXTENSION` and `GH_PATH` actually.",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "3766452399",
+    "pr_number": 14006,
+    "pr_file": "pkg/search/searcher.go",
+    "created_at": "2026-08-13T12:10:12+00:00",
+    "commented_code": "u.SetQuery(\"advanced_search\", \"true\")\n \t\t\t}\n \t\t}\n+\n+\t\tswitch query.SearchType {\n+\t\tcase \"semantic\":\n+\t\t\tif !features.SemanticSearch {",
+    "repo_full_name": "cli/cli",
+    "discussion_comments": [
+      {
+        "comment_id": "3775187568",
+        "repo_full_name": "cli/cli",
+        "pr_number": 14006,
+        "pr_file": "pkg/search/searcher.go",
+        "discussion_id": "3766452399",
+        "commented_code": "@@ -226,6 +234,19 @@ func (s searcher) search(query Query, result interface{}) (string, error) {\n \t\t\t\tu.SetQuery(\"advanced_search\", \"true\")\n \t\t\t}\n \t\t}\n+\n+\t\tswitch query.SearchType {\n+\t\tcase \"semantic\":\n+\t\t\tif !features.SemanticSearch {",
+        "comment_created_at": "2026-08-13T12:10:12+00:00",
+        "comment_author": "babakks",
+        "comment_body": "No. This is not like other features that would eventually be supported on all supported hosts. Currently, there's no plan for GHES to support the semantic search, so this check may live here indefinitely.\r\n\r\nOn the other hand, although this is a `github.com`/GHEC only feature, it's still best to have explicit boolean feature fields for them, to provide a user-friendly error message when someone on GHES tries to use them. Note that, we already do a schema inspection anyway, so it's not an additional cost.",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "3473947151",
+    "pr_number": 13722,
+    "pr_file": "internal/agents/detect.go",
+    "created_at": "2026-06-25T11:17:35+00:00",
+    "commented_code": "// OpenCode \u2014 https://github.com/anomalyco/opencode\n \t// OPENCODE: https://github.com/anomalyco/opencode/blob/fde201c286a83ff32dda9b41d61d734a4449fe70/packages/opencode/src/index.ts#L78-L80\n-\tif isSet(\"OPENCODE\") {\n+\t// OPENCODE_CALLER: https://github.com/anomalyco/opencode/blob/31b58b470465977f9b9b6bd9a17bfe3d76f1a229/packages/opencode/src/ide/index.ts#L40\n+\t// OPENCODE_CLIENT: https://github.com/anomalyco/opencode/blob/31b58b470465977f9b9b6bd9a17bfe3d76f1a229/packages/core/src/flag/flag.ts#L75-L76\n+\tif isSet(\"OPENCODE\") || isSet(\"OPENCODE_CALLER\") || isSet(\"OPENCODE_CLIENT\") {",
+    "repo_full_name": "cli/cli",
+    "discussion_comments": [
+      {
+        "comment_id": "3473947151",
+        "repo_full_name": "cli/cli",
+        "pr_number": 13722,
+        "pr_file": "internal/agents/detect.go",
+        "discussion_id": "3473947151",
+        "commented_code": "@@ -82,18 +92,88 @@ func detectWith(lookup func(string) (string, bool)) AgentName {\n \n \t// OpenCode \u2014 https://github.com/anomalyco/opencode\n \t// OPENCODE: https://github.com/anomalyco/opencode/blob/fde201c286a83ff32dda9b41d61d734a4449fe70/packages/opencode/src/index.ts#L78-L80\n-\tif isSet(\"OPENCODE\") {\n+\t// OPENCODE_CALLER: https://github.com/anomalyco/opencode/blob/31b58b470465977f9b9b6bd9a17bfe3d76f1a229/packages/opencode/src/ide/index.ts#L40\n+\t// OPENCODE_CLIENT: https://github.com/anomalyco/opencode/blob/31b58b470465977f9b9b6bd9a17bfe3d76f1a229/packages/core/src/flag/flag.ts#L75-L76\n+\tif isSet(\"OPENCODE\") || isSet(\"OPENCODE_CALLER\") || isSet(\"OPENCODE_CLIENT\") {",
+        "comment_created_at": "2026-06-25T11:17:35+00:00",
+        "comment_author": "babakks",
+        "comment_body": "**nitpick:** do we need to check `OPENCODE_CALLER`? As I'm checking the code it's set when the opencode's VS Code extension creates a new terminal and then runs `opencode` in it ([here](https://github.com/anomalyco/opencode/blob/f55d8fa3ff5948f8109713d58e10f18948d56fc5/sdks/vscode/src/extension.ts#L60)). I mean, it seems like we're not the intended audience of the env var.",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "3475284174",
+        "repo_full_name": "cli/cli",
+        "pr_number": 13722,
+        "pr_file": "internal/agents/detect.go",
+        "discussion_id": "3473947151",
+        "commented_code": "@@ -82,18 +92,88 @@ func detectWith(lookup func(string) (string, bool)) AgentName {\n \n \t// OpenCode \u2014 https://github.com/anomalyco/opencode\n \t// OPENCODE: https://github.com/anomalyco/opencode/blob/fde201c286a83ff32dda9b41d61d734a4449fe70/packages/opencode/src/index.ts#L78-L80\n-\tif isSet(\"OPENCODE\") {\n+\t// OPENCODE_CALLER: https://github.com/anomalyco/opencode/blob/31b58b470465977f9b9b6bd9a17bfe3d76f1a229/packages/opencode/src/ide/index.ts#L40\n+\t// OPENCODE_CLIENT: https://github.com/anomalyco/opencode/blob/31b58b470465977f9b9b6bd9a17bfe3d76f1a229/packages/core/src/flag/flag.ts#L75-L76\n+\tif isSet(\"OPENCODE\") || isSet(\"OPENCODE_CALLER\") || isSet(\"OPENCODE_CLIENT\") {",
+        "comment_created_at": "2026-06-25T14:43:03+00:00",
+        "comment_author": "BagToad",
+        "comment_body": "Fixed by 286980b8f80199640b22fbc6e4cc5928f1ea9685",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "3475467458",
+        "repo_full_name": "cli/cli",
+        "pr_number": 13722,
+        "pr_file": "internal/agents/detect.go",
+        "discussion_id": "3473947151",
+        "commented_code": "@@ -82,18 +92,88 @@ func detectWith(lookup func(string) (string, bool)) AgentName {\n \n \t// OpenCode \u2014 https://github.com/anomalyco/opencode\n \t// OPENCODE: https://github.com/anomalyco/opencode/blob/fde201c286a83ff32dda9b41d61d734a4449fe70/packages/opencode/src/index.ts#L78-L80\n-\tif isSet(\"OPENCODE\") {\n+\t// OPENCODE_CALLER: https://github.com/anomalyco/opencode/blob/31b58b470465977f9b9b6bd9a17bfe3d76f1a229/packages/opencode/src/ide/index.ts#L40\n+\t// OPENCODE_CLIENT: https://github.com/anomalyco/opencode/blob/31b58b470465977f9b9b6bd9a17bfe3d76f1a229/packages/core/src/flag/flag.ts#L75-L76\n+\tif isSet(\"OPENCODE\") || isSet(\"OPENCODE_CALLER\") || isSet(\"OPENCODE_CLIENT\") {",
+        "comment_created_at": "2026-06-25T15:09:34+00:00",
+        "comment_author": "BagToad",
+        "comment_body": "Also added a code comment.",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "3473979180",
+    "pr_number": 13722,
+    "pr_file": "internal/agents/detect.go",
+    "created_at": "2026-06-25T11:23:47+00:00",
+    "commented_code": "// OpenCode \u2014 https://github.com/anomalyco/opencode\n \t// OPENCODE: https://github.com/anomalyco/opencode/blob/fde201c286a83ff32dda9b41d61d734a4449fe70/packages/opencode/src/index.ts#L78-L80\n-\tif isSet(\"OPENCODE\") {\n+\t// OPENCODE_CALLER: https://github.com/anomalyco/opencode/blob/31b58b470465977f9b9b6bd9a17bfe3d76f1a229/packages/opencode/src/ide/index.ts#L40\n+\t// OPENCODE_CLIENT: https://github.com/anomalyco/opencode/blob/31b58b470465977f9b9b6bd9a17bfe3d76f1a229/packages/core/src/flag/flag.ts#L75-L76\n+\tif isSet(\"OPENCODE\") || isSet(\"OPENCODE_CALLER\") || isSet(\"OPENCODE_CLIENT\") {\n \t\treturn agentOpencode\n \t}\n \n+\t// Antigravity\n+\t// No first-party docs\n+\tif isSet(\"ANTIGRAVITY_AGENT\") {\n+\t\treturn agentAntigravity\n+\t}\n+\n+\t// Augment CLI\n+\t// No first-party docs\n+\tif isSet(\"AUGMENT_AGENT\") {\n+\t\treturn agentAugmentCLI\n+\t}\n+\n+\t// Replit\n+\t// REPL_ID is present throughout any Replit environment, not only when a\n+\t// Replit agent is driving the CLI, so it is a broad, low-confidence signal.\n+\t// REPL_ID: https://github.com/replit/go-replidentity/blob/2966ea2d227d572f6054ee8f077ad16a1be02663/examples/extract.go#L25\n+\tif isSet(\"REPL_ID\") {\n+\t\treturn agentReplit\n+\t}\n+\n \t// Anthropic Claude Code \u2014 https://docs.anthropic.com/en/docs/agents-and-tools/claude-code/overview\n \t// CLAUDECODE: https://code.claude.com/docs/en/env-vars (CLAUDECODE section)\n-\t// Checked last because other agents (e.g. Amp) set CLAUDECODE=1 alongside their own vars.\n-\tif isSet(\"CLAUDECODE\") {\n+\t// CLAUDE_CODE, CLAUDE_CODE_IS_COWORK: no first-party docs\n+\t//\n+\t// Cowork is a Claude Code mode that also sets CLAUDECODE, so it is checked\n+\t// first to win over the generic Claude Code signal below.\n+\tif isSet(\"CLAUDE_CODE_IS_COWORK\") {\n+\t\treturn agentCowork\n+\t}\n+\n+\t// Claude Code is checked after Amp and Cowork, which also set CLAUDECODE, so\n+\t// those more specific agents are detected first.\n+\tif isSet(\"CLAUDECODE\") || isSet(\"CLAUDE_CODE\") {\n \t\t// There is a CLAUDE_CODE_ENTRYPOINT env var that is set to `cli` or `desktop` etc, but it's not documented\n \t\t// so we don't want to rely on it too heavily. We'll just return a generic claude-code agent name.\n \t\treturn agentClaudeCode\n \t}\n \n+\t// Cursor\n+\t// No first-party docs\n+\t// CURSOR_TRACE_ID (IDE) takes precedence over the Cursor CLI signal below.\n+\tif isSet(\"CURSOR_TRACE_ID\") {\n+\t\treturn agentCursor\n+\t}\n+\n+\t// Cursor CLI\n+\t// No first-party docs\n+\tif isSet(\"CURSOR_AGENT\") || valueOf(\"CURSOR_EXTENSION_HOST_ROLE\") == \"agent-exec\" {\n+\t\treturn agentCursorCLI\n+\t}\n+\n+\t// Single-source signals matched against one environment variable. These\n+\t// carry lower corroboration than the presence-based agents above, so they\n+\t// are checked after them.\n+\n+\t// Kiro\n+\t// No first-party docs\n+\tif valueOf(\"TERM_PROGRAM\") == \"kiro\" {\n+\t\treturn agentKiro\n+\t}\n+\n+\t// Pi\n+\t// No first-party docs\n+\t// Anchored to a path separator so it only matches \".pi/agent\" as a real\n+\t// path segment, not an incidental substring.\n+\tif strings.Contains(valueOf(\"PATH\"), \"/.pi/agent\") {\n+\t\treturn agentPi\n+\t}",
+    "repo_full_name": "cli/cli",
+    "discussion_comments": [
+      {
+        "comment_id": "3473979180",
+        "repo_full_name": "cli/cli",
+        "pr_number": 13722,
+        "pr_file": "internal/agents/detect.go",
+        "discussion_id": "3473979180",
+        "commented_code": "@@ -82,18 +92,88 @@ func detectWith(lookup func(string) (string, bool)) AgentName {\n \n \t// OpenCode \u2014 https://github.com/anomalyco/opencode\n \t// OPENCODE: https://github.com/anomalyco/opencode/blob/fde201c286a83ff32dda9b41d61d734a4449fe70/packages/opencode/src/index.ts#L78-L80\n-\tif isSet(\"OPENCODE\") {\n+\t// OPENCODE_CALLER: https://github.com/anomalyco/opencode/blob/31b58b470465977f9b9b6bd9a17bfe3d76f1a229/packages/opencode/src/ide/index.ts#L40\n+\t// OPENCODE_CLIENT: https://github.com/anomalyco/opencode/blob/31b58b470465977f9b9b6bd9a17bfe3d76f1a229/packages/core/src/flag/flag.ts#L75-L76\n+\tif isSet(\"OPENCODE\") || isSet(\"OPENCODE_CALLER\") || isSet(\"OPENCODE_CLIENT\") {\n \t\treturn agentOpencode\n \t}\n \n+\t// Antigravity\n+\t// No first-party docs\n+\tif isSet(\"ANTIGRAVITY_AGENT\") {\n+\t\treturn agentAntigravity\n+\t}\n+\n+\t// Augment CLI\n+\t// No first-party docs\n+\tif isSet(\"AUGMENT_AGENT\") {\n+\t\treturn agentAugmentCLI\n+\t}\n+\n+\t// Replit\n+\t// REPL_ID is present throughout any Replit environment, not only when a\n+\t// Replit agent is driving the CLI, so it is a broad, low-confidence signal.\n+\t// REPL_ID: https://github.com/replit/go-replidentity/blob/2966ea2d227d572f6054ee8f077ad16a1be02663/examples/extract.go#L25\n+\tif isSet(\"REPL_ID\") {\n+\t\treturn agentReplit\n+\t}\n+\n \t// Anthropic Claude Code \u2014 https://docs.anthropic.com/en/docs/agents-and-tools/claude-code/overview\n \t// CLAUDECODE: https://code.claude.com/docs/en/env-vars (CLAUDECODE section)\n-\t// Checked last because other agents (e.g. Amp) set CLAUDECODE=1 alongside their own vars.\n-\tif isSet(\"CLAUDECODE\") {\n+\t// CLAUDE_CODE, CLAUDE_CODE_IS_COWORK: no first-party docs\n+\t//\n+\t// Cowork is a Claude Code mode that also sets CLAUDECODE, so it is checked\n+\t// first to win over the generic Claude Code signal below.\n+\tif isSet(\"CLAUDE_CODE_IS_COWORK\") {\n+\t\treturn agentCowork\n+\t}\n+\n+\t// Claude Code is checked after Amp and Cowork, which also set CLAUDECODE, so\n+\t// those more specific agents are detected first.\n+\tif isSet(\"CLAUDECODE\") || isSet(\"CLAUDE_CODE\") {\n \t\t// There is a CLAUDE_CODE_ENTRYPOINT env var that is set to `cli` or `desktop` etc, but it's not documented\n \t\t// so we don't want to rely on it too heavily. We'll just return a generic claude-code agent name.\n \t\treturn agentClaudeCode\n \t}\n \n+\t// Cursor\n+\t// No first-party docs\n+\t// CURSOR_TRACE_ID (IDE) takes precedence over the Cursor CLI signal below.\n+\tif isSet(\"CURSOR_TRACE_ID\") {\n+\t\treturn agentCursor\n+\t}\n+\n+\t// Cursor CLI\n+\t// No first-party docs\n+\tif isSet(\"CURSOR_AGENT\") || valueOf(\"CURSOR_EXTENSION_HOST_ROLE\") == \"agent-exec\" {\n+\t\treturn agentCursorCLI\n+\t}\n+\n+\t// Single-source signals matched against one environment variable. These\n+\t// carry lower corroboration than the presence-based agents above, so they\n+\t// are checked after them.\n+\n+\t// Kiro\n+\t// No first-party docs\n+\tif valueOf(\"TERM_PROGRAM\") == \"kiro\" {\n+\t\treturn agentKiro\n+\t}\n+\n+\t// Pi\n+\t// No first-party docs\n+\t// Anchored to a path separator so it only matches \".pi/agent\" as a real\n+\t// path segment, not an incidental substring.\n+\tif strings.Contains(valueOf(\"PATH\"), \"/.pi/agent\") {\n+\t\treturn agentPi\n+\t}",
+        "comment_created_at": "2026-06-25T11:23:47+00:00",
+        "comment_author": "babakks",
+        "comment_body": "**nitpick:** this won't work on Windows, so maybe (I'm not sure if the same dotfile name applies to Windows, though):\n\n\n```suggestion\n\t// Pi\n\t// No first-party docs\n\t// Anchored to a path separator so it only matches \".pi/agent\" as a real\n\t// path segment, not an incidental substring.\n\tif strings.Contains(valueOf(\"PATH\"), \"/.pi/agent\") || strings.Contains(valueOf(\"PATH\"), \"\\\\.pi\\\\agent\") {\n\t\treturn agentPi\n\t}\n```",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "3475284968",
+        "repo_full_name": "cli/cli",
+        "pr_number": 13722,
+        "pr_file": "internal/agents/detect.go",
+        "discussion_id": "3473979180",
+        "commented_code": "@@ -82,18 +92,88 @@ func detectWith(lookup func(string) (string, bool)) AgentName {\n \n \t// OpenCode \u2014 https://github.com/anomalyco/opencode\n \t// OPENCODE: https://github.com/anomalyco/opencode/blob/fde201c286a83ff32dda9b41d61d734a4449fe70/packages/opencode/src/index.ts#L78-L80\n-\tif isSet(\"OPENCODE\") {\n+\t// OPENCODE_CALLER: https://github.com/anomalyco/opencode/blob/31b58b470465977f9b9b6bd9a17bfe3d76f1a229/packages/opencode/src/ide/index.ts#L40\n+\t// OPENCODE_CLIENT: https://github.com/anomalyco/opencode/blob/31b58b470465977f9b9b6bd9a17bfe3d76f1a229/packages/core/src/flag/flag.ts#L75-L76\n+\tif isSet(\"OPENCODE\") || isSet(\"OPENCODE_CALLER\") || isSet(\"OPENCODE_CLIENT\") {\n \t\treturn agentOpencode\n \t}\n \n+\t// Antigravity\n+\t// No first-party docs\n+\tif isSet(\"ANTIGRAVITY_AGENT\") {\n+\t\treturn agentAntigravity\n+\t}\n+\n+\t// Augment CLI\n+\t// No first-party docs\n+\tif isSet(\"AUGMENT_AGENT\") {\n+\t\treturn agentAugmentCLI\n+\t}\n+\n+\t// Replit\n+\t// REPL_ID is present throughout any Replit environment, not only when a\n+\t// Replit agent is driving the CLI, so it is a broad, low-confidence signal.\n+\t// REPL_ID: https://github.com/replit/go-replidentity/blob/2966ea2d227d572f6054ee8f077ad16a1be02663/examples/extract.go#L25\n+\tif isSet(\"REPL_ID\") {\n+\t\treturn agentReplit\n+\t}\n+\n \t// Anthropic Claude Code \u2014 https://docs.anthropic.com/en/docs/agents-and-tools/claude-code/overview\n \t// CLAUDECODE: https://code.claude.com/docs/en/env-vars (CLAUDECODE section)\n-\t// Checked last because other agents (e.g. Amp) set CLAUDECODE=1 alongside their own vars.\n-\tif isSet(\"CLAUDECODE\") {\n+\t// CLAUDE_CODE, CLAUDE_CODE_IS_COWORK: no first-party docs\n+\t//\n+\t// Cowork is a Claude Code mode that also sets CLAUDECODE, so it is checked\n+\t// first to win over the generic Claude Code signal below.\n+\tif isSet(\"CLAUDE_CODE_IS_COWORK\") {\n+\t\treturn agentCowork\n+\t}\n+\n+\t// Claude Code is checked after Amp and Cowork, which also set CLAUDECODE, so\n+\t// those more specific agents are detected first.\n+\tif isSet(\"CLAUDECODE\") || isSet(\"CLAUDE_CODE\") {\n \t\t// There is a CLAUDE_CODE_ENTRYPOINT env var that is set to `cli` or `desktop` etc, but it's not documented\n \t\t// so we don't want to rely on it too heavily. We'll just return a generic claude-code agent name.\n \t\treturn agentClaudeCode\n \t}\n \n+\t// Cursor\n+\t// No first-party docs\n+\t// CURSOR_TRACE_ID (IDE) takes precedence over the Cursor CLI signal below.\n+\tif isSet(\"CURSOR_TRACE_ID\") {\n+\t\treturn agentCursor\n+\t}\n+\n+\t// Cursor CLI\n+\t// No first-party docs\n+\tif isSet(\"CURSOR_AGENT\") || valueOf(\"CURSOR_EXTENSION_HOST_ROLE\") == \"agent-exec\" {\n+\t\treturn agentCursorCLI\n+\t}\n+\n+\t// Single-source signals matched against one environment variable. These\n+\t// carry lower corroboration than the presence-based agents above, so they\n+\t// are checked after them.\n+\n+\t// Kiro\n+\t// No first-party docs\n+\tif valueOf(\"TERM_PROGRAM\") == \"kiro\" {\n+\t\treturn agentKiro\n+\t}\n+\n+\t// Pi\n+\t// No first-party docs\n+\t// Anchored to a path separator so it only matches \".pi/agent\" as a real\n+\t// path segment, not an incidental substring.\n+\tif strings.Contains(valueOf(\"PATH\"), \"/.pi/agent\") {\n+\t\treturn agentPi\n+\t}",
+        "comment_created_at": "2026-06-25T14:43:11+00:00",
+        "comment_author": "BagToad",
+        "comment_body": "Fixed by 12fba3efeceae3d5d4940d4e5e8724c4dc85f1af",
+        "pr_file_module": null
+      }
+    ]
+  }
+]

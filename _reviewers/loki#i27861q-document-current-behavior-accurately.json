@@ -1,0 +1,262 @@
+[
+  {
+    "discussion_id": "4720090477",
+    "pr_number": 26768,
+    "pr_file": "pkg/dataobj/builder/multi_builder.go",
+    "created_at": "2026-11-27T13:41:11+00:00",
+    "commented_code": "NewBuilder(tenant string) (*logsobj.Builder, error)\n }\n \n-// MultiObjectBuilder keeps one [logsobj.Builder] per tenant and ToC window.\n+// MultiObjectBuilder keeps the builders of each tenant and ToC window. A\n+// tenant with a late log threshold can get a second builder per window, for the\n+// late lines of that window.\n type MultiObjectBuilder struct {\n-\tbuilders         map[builderScope]WatermarkedBuilder\n+\tbuildersByToc    map[tocKey]*tocScopedBuilders\n \tbuilderFactory   builderFactory\n \tmaxBufferedBytes int\n \twatermarks       *watermarkCache\n+\toverrides        TenantOverrides\n }\n \n-// builderScope identifies the entries a single builder in a\n-// [MultiObjectBuilder] accepts.\n-type builderScope struct {\n+// tocKey identifies one ToC: the ToC of a tenant and a time window. The ToC\n+// watermark belongs to this ToC.\n+type tocKey struct {\n \ttenant string\n \twindow time.Time\n }\n \n-func (s builderScope) String() string {\n-\treturn fmt.Sprintf(\"{tenant=%s, window=%s}\", s.tenant, s.window.Format(time.RFC3339))\n+func (k tocKey) String() string {\n+\treturn fmt.Sprintf(\"{tenant=%s, window=%s}\", k.tenant, k.window.Format(time.RFC3339))\n }\n \n-func compareScopes(a, b builderScope) int {\n+func compareTocKeys(a, b tocKey) int {\n \treturn cmp.Or(strings.Compare(a.tenant, b.tenant), a.window.Compare(b.window))\n }\n \n-// NewMultiObjectBuilder creates a new builder group scoped by tenant and ToC\n-// window. maxBufferedBytes is the combined upper bound across all builders.\n-// The group drops the records that the ToC watermarks already cover.\n-func NewMultiObjectBuilder(builderFactory builderFactory, maxBufferedBytes int, watermarks *watermarkCache) *MultiObjectBuilder {\n+// class tells whether a builder holds the lines that reached Kafka soon after\n+// their timestamp, or long after it.\n+type class int\n+\n+const (\n+\tinTimeClass class = iota\n+\tlateClass\n+)\n+\n+func (c class) String() string {\n+\tif c == lateClass {\n+\t\treturn \"late\"\n+\t}\n+\treturn \"in_time\"\n+}\n+\n+// classes lists the classes in the order that the flush handles them.\n+var classes = []class{inTimeClass, lateClass}\n+\n+// tocScopedBuilders holds the builders whose indexes go to the same ToC: the\n+// builder of the in-time lines and the builder of the late lines of one tenant\n+// and window. A class that has no lines has no builder.\n+//\n+// Both builders share the initial watermark: the ToC watermark that the first\n+// record of the ToC was checked against. The flush expects the ToC to hold it\n+// when it adds the indexes. Nil means the ToC holds no watermark for the\n+// partition.\n+type tocScopedBuilders struct {\n+\ttoc              tocKey\n+\tinitialWatermark *int64\n+\tbuilders         map[class]logsBuilder\n+}\n+\n+// all returns the builders that exist, in-time first.\n+func (t *tocScopedBuilders) all() []logsBuilder {\n+\tvar result []logsBuilder\n+\tfor _, c := range classes {\n+\t\tif b, ok := t.builders[c]; ok {\n+\t\t\tresult = append(result, b)\n+\t\t}\n+\t}\n+\treturn result\n+}\n+\n+func (t *tocScopedBuilders) estimatedSize() int {\n+\tsize := 0\n+\tfor _, b := range t.all() {\n+\t\tsize += b.GetEstimatedSize()\n+\t}\n+\treturn size\n+}\n+\n+// NewMultiObjectBuilder creates a builder group. It keeps the builders of each\n+// tenant and ToC window. maxBufferedBytes is the combined upper bound across\n+// all builders. The group drops the records that the ToC watermarks already\n+// cover.\n+//\n+// The group puts a line in a separate builder if its record reached Kafka more\n+// than the late threshold of the tenant after the line timestamp. It reads the\n+// threshold for each record, so the threshold can change at runtime.\n+func NewMultiObjectBuilder(builderFactory builderFactory, maxBufferedBytes int, watermarks *watermarkCache, overrides TenantOverrides) *MultiObjectBuilder {\n \treturn &MultiObjectBuilder{\n \t\twatermarks:       watermarks,\n-\t\tbuilders:         make(map[builderScope]WatermarkedBuilder),\n+\t\tbuildersByToc:    make(map[tocKey]*tocScopedBuilders),\n \t\tbuilderFactory:   builderFactory,\n \t\tmaxBufferedBytes: maxBufferedBytes,\n+\t\toverrides:        overrides,\n \t}\n }\n \n var _ multiBuilder = (*MultiObjectBuilder)(nil)\n \n-// AppendResult counts what Append did with the scopes of a record.\n+// AppendResult counts what Append did with the ToCs of a record.",
+    "repo_full_name": "grafana/loki",
+    "discussion_comments": [
+      {
+        "comment_id": "4720090477",
+        "repo_full_name": "grafana/loki",
+        "pr_number": 26768,
+        "pr_file": "pkg/dataobj/builder/multi_builder.go",
+        "discussion_id": "4720090477",
+        "commented_code": "@@ -18,44 +18,105 @@ type builderFactory interface {\n \tNewBuilder(tenant string) (*logsobj.Builder, error)\n }\n \n-// MultiObjectBuilder keeps one [logsobj.Builder] per tenant and ToC window.\n+// MultiObjectBuilder keeps the builders of each tenant and ToC window. A\n+// tenant with a late log threshold can get a second builder per window, for the\n+// late lines of that window.\n type MultiObjectBuilder struct {\n-\tbuilders         map[builderScope]WatermarkedBuilder\n+\tbuildersByToc    map[tocKey]*tocScopedBuilders\n \tbuilderFactory   builderFactory\n \tmaxBufferedBytes int\n \twatermarks       *watermarkCache\n+\toverrides        TenantOverrides\n }\n \n-// builderScope identifies the entries a single builder in a\n-// [MultiObjectBuilder] accepts.\n-type builderScope struct {\n+// tocKey identifies one ToC: the ToC of a tenant and a time window. The ToC\n+// watermark belongs to this ToC.\n+type tocKey struct {\n \ttenant string\n \twindow time.Time\n }\n \n-func (s builderScope) String() string {\n-\treturn fmt.Sprintf(\"{tenant=%s, window=%s}\", s.tenant, s.window.Format(time.RFC3339))\n+func (k tocKey) String() string {\n+\treturn fmt.Sprintf(\"{tenant=%s, window=%s}\", k.tenant, k.window.Format(time.RFC3339))\n }\n \n-func compareScopes(a, b builderScope) int {\n+func compareTocKeys(a, b tocKey) int {\n \treturn cmp.Or(strings.Compare(a.tenant, b.tenant), a.window.Compare(b.window))\n }\n \n-// NewMultiObjectBuilder creates a new builder group scoped by tenant and ToC\n-// window. maxBufferedBytes is the combined upper bound across all builders.\n-// The group drops the records that the ToC watermarks already cover.\n-func NewMultiObjectBuilder(builderFactory builderFactory, maxBufferedBytes int, watermarks *watermarkCache) *MultiObjectBuilder {\n+// class tells whether a builder holds the lines that reached Kafka soon after\n+// their timestamp, or long after it.\n+type class int\n+\n+const (\n+\tinTimeClass class = iota\n+\tlateClass\n+)\n+\n+func (c class) String() string {\n+\tif c == lateClass {\n+\t\treturn \"late\"\n+\t}\n+\treturn \"in_time\"\n+}\n+\n+// classes lists the classes in the order that the flush handles them.\n+var classes = []class{inTimeClass, lateClass}\n+\n+// tocScopedBuilders holds the builders whose indexes go to the same ToC: the\n+// builder of the in-time lines and the builder of the late lines of one tenant\n+// and window. A class that has no lines has no builder.\n+//\n+// Both builders share the initial watermark: the ToC watermark that the first\n+// record of the ToC was checked against. The flush expects the ToC to hold it\n+// when it adds the indexes. Nil means the ToC holds no watermark for the\n+// partition.\n+type tocScopedBuilders struct {\n+\ttoc              tocKey\n+\tinitialWatermark *int64\n+\tbuilders         map[class]logsBuilder\n+}\n+\n+// all returns the builders that exist, in-time first.\n+func (t *tocScopedBuilders) all() []logsBuilder {\n+\tvar result []logsBuilder\n+\tfor _, c := range classes {\n+\t\tif b, ok := t.builders[c]; ok {\n+\t\t\tresult = append(result, b)\n+\t\t}\n+\t}\n+\treturn result\n+}\n+\n+func (t *tocScopedBuilders) estimatedSize() int {\n+\tsize := 0\n+\tfor _, b := range t.all() {\n+\t\tsize += b.GetEstimatedSize()\n+\t}\n+\treturn size\n+}\n+\n+// NewMultiObjectBuilder creates a builder group. It keeps the builders of each\n+// tenant and ToC window. maxBufferedBytes is the combined upper bound across\n+// all builders. The group drops the records that the ToC watermarks already\n+// cover.\n+//\n+// The group puts a line in a separate builder if its record reached Kafka more\n+// than the late threshold of the tenant after the line timestamp. It reads the\n+// threshold for each record, so the threshold can change at runtime.\n+func NewMultiObjectBuilder(builderFactory builderFactory, maxBufferedBytes int, watermarks *watermarkCache, overrides TenantOverrides) *MultiObjectBuilder {\n \treturn &MultiObjectBuilder{\n \t\twatermarks:       watermarks,\n-\t\tbuilders:         make(map[builderScope]WatermarkedBuilder),\n+\t\tbuildersByToc:    make(map[tocKey]*tocScopedBuilders),\n \t\tbuilderFactory:   builderFactory,\n \t\tmaxBufferedBytes: maxBufferedBytes,\n+\t\toverrides:        overrides,\n \t}\n }\n \n var _ multiBuilder = (*MultiObjectBuilder)(nil)\n \n-// AppendResult counts what Append did with the scopes of a record.\n+// AppendResult counts what Append did with the ToCs of a record.",
+        "comment_created_at": "2026-11-27T13:41:11+00:00",
+        "comment_author": "pracucci",
+        "comment_body": "The comments on `AppendResult` do not match the code. `Dropped` (line 123) says 'dropped substreams', but `Append` increments it once per ToC, before it looks at the classes. A window with both an in-time and a late stream counts 1, and the test `drops a record that feeds both builders as a whole` expects `Dropped: 1`. `Appended` counts builders, so the same window adds 2. This line, 'counts what Append did with the ToCs of a record', fits `Dropped` but not `Appended`.\n\nSuggested wording: `Appended` is the number of builders that received lines. `Dropped` is the number of ToCs whose watermark already covers the record offset. A ToC counts once, whatever its number of builders.",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "4738796579",
+        "repo_full_name": "grafana/loki",
+        "pr_number": 26768,
+        "pr_file": "pkg/dataobj/builder/multi_builder.go",
+        "discussion_id": "4720090477",
+        "commented_code": "@@ -18,44 +18,105 @@ type builderFactory interface {\n \tNewBuilder(tenant string) (*logsobj.Builder, error)\n }\n \n-// MultiObjectBuilder keeps one [logsobj.Builder] per tenant and ToC window.\n+// MultiObjectBuilder keeps the builders of each tenant and ToC window. A\n+// tenant with a late log threshold can get a second builder per window, for the\n+// late lines of that window.\n type MultiObjectBuilder struct {\n-\tbuilders         map[builderScope]WatermarkedBuilder\n+\tbuildersByToc    map[tocKey]*tocScopedBuilders\n \tbuilderFactory   builderFactory\n \tmaxBufferedBytes int\n \twatermarks       *watermarkCache\n+\toverrides        TenantOverrides\n }\n \n-// builderScope identifies the entries a single builder in a\n-// [MultiObjectBuilder] accepts.\n-type builderScope struct {\n+// tocKey identifies one ToC: the ToC of a tenant and a time window. The ToC\n+// watermark belongs to this ToC.\n+type tocKey struct {\n \ttenant string\n \twindow time.Time\n }\n \n-func (s builderScope) String() string {\n-\treturn fmt.Sprintf(\"{tenant=%s, window=%s}\", s.tenant, s.window.Format(time.RFC3339))\n+func (k tocKey) String() string {\n+\treturn fmt.Sprintf(\"{tenant=%s, window=%s}\", k.tenant, k.window.Format(time.RFC3339))\n }\n \n-func compareScopes(a, b builderScope) int {\n+func compareTocKeys(a, b tocKey) int {\n \treturn cmp.Or(strings.Compare(a.tenant, b.tenant), a.window.Compare(b.window))\n }\n \n-// NewMultiObjectBuilder creates a new builder group scoped by tenant and ToC\n-// window. maxBufferedBytes is the combined upper bound across all builders.\n-// The group drops the records that the ToC watermarks already cover.\n-func NewMultiObjectBuilder(builderFactory builderFactory, maxBufferedBytes int, watermarks *watermarkCache) *MultiObjectBuilder {\n+// class tells whether a builder holds the lines that reached Kafka soon after\n+// their timestamp, or long after it.\n+type class int\n+\n+const (\n+\tinTimeClass class = iota\n+\tlateClass\n+)\n+\n+func (c class) String() string {\n+\tif c == lateClass {\n+\t\treturn \"late\"\n+\t}\n+\treturn \"in_time\"\n+}\n+\n+// classes lists the classes in the order that the flush handles them.\n+var classes = []class{inTimeClass, lateClass}\n+\n+// tocScopedBuilders holds the builders whose indexes go to the same ToC: the\n+// builder of the in-time lines and the builder of the late lines of one tenant\n+// and window. A class that has no lines has no builder.\n+//\n+// Both builders share the initial watermark: the ToC watermark that the first\n+// record of the ToC was checked against. The flush expects the ToC to hold it\n+// when it adds the indexes. Nil means the ToC holds no watermark for the\n+// partition.\n+type tocScopedBuilders struct {\n+\ttoc              tocKey\n+\tinitialWatermark *int64\n+\tbuilders         map[class]logsBuilder\n+}\n+\n+// all returns the builders that exist, in-time first.\n+func (t *tocScopedBuilders) all() []logsBuilder {\n+\tvar result []logsBuilder\n+\tfor _, c := range classes {\n+\t\tif b, ok := t.builders[c]; ok {\n+\t\t\tresult = append(result, b)\n+\t\t}\n+\t}\n+\treturn result\n+}\n+\n+func (t *tocScopedBuilders) estimatedSize() int {\n+\tsize := 0\n+\tfor _, b := range t.all() {\n+\t\tsize += b.GetEstimatedSize()\n+\t}\n+\treturn size\n+}\n+\n+// NewMultiObjectBuilder creates a builder group. It keeps the builders of each\n+// tenant and ToC window. maxBufferedBytes is the combined upper bound across\n+// all builders. The group drops the records that the ToC watermarks already\n+// cover.\n+//\n+// The group puts a line in a separate builder if its record reached Kafka more\n+// than the late threshold of the tenant after the line timestamp. It reads the\n+// threshold for each record, so the threshold can change at runtime.\n+func NewMultiObjectBuilder(builderFactory builderFactory, maxBufferedBytes int, watermarks *watermarkCache, overrides TenantOverrides) *MultiObjectBuilder {\n \treturn &MultiObjectBuilder{\n \t\twatermarks:       watermarks,\n-\t\tbuilders:         make(map[builderScope]WatermarkedBuilder),\n+\t\tbuildersByToc:    make(map[tocKey]*tocScopedBuilders),\n \t\tbuilderFactory:   builderFactory,\n \t\tmaxBufferedBytes: maxBufferedBytes,\n+\t\toverrides:        overrides,\n \t}\n }\n \n var _ multiBuilder = (*MultiObjectBuilder)(nil)\n \n-// AppendResult counts what Append did with the scopes of a record.\n+// AppendResult counts what Append did with the ToCs of a record.",
+        "comment_created_at": "2026-11-30T11:55:46+00:00",
+        "comment_author": "ivkalita",
+        "comment_body": "Addressed in https://github.com/grafana/loki/commit/d64dff858656fe3095556013ae13c20dd30f179a.",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "4740029462",
+    "pr_number": 26768,
+    "pr_file": "pkg/dataobj/builder/flush_committer.go",
+    "created_at": "2026-11-30T13:45:55+00:00",
+    "commented_code": "partition int32\n \tlogger    log.Logger\n \n-\t// concurrency is the maximum number of builders that one flush has in\n-\t// progress. Each builder in progress holds its sorted object until the ToC\n-\t// records its index, so concurrency also bounds the sorted objects in\n-\t// memory. It is at least 1.\n+\t// concurrency is the maximum number of ToC windows that one flush has in\n+\t// progress. A ToC window in progress holds the sorted object of one builder at a\n+\t// time, so concurrency also bounds the sorted objects in memory. It is at\n+\t// least 1.",
+    "repo_full_name": "grafana/loki",
+    "discussion_comments": [
+      {
+        "comment_id": "4740029462",
+        "repo_full_name": "grafana/loki",
+        "pr_number": 26768,
+        "pr_file": "pkg/dataobj/builder/flush_committer.go",
+        "discussion_id": "4740029462",
+        "commented_code": "@@ -58,10 +60,10 @@ type flushCommitterImpl struct {\n \tpartition int32\n \tlogger    log.Logger\n \n-\t// concurrency is the maximum number of builders that one flush has in\n-\t// progress. Each builder in progress holds its sorted object until the ToC\n-\t// records its index, so concurrency also bounds the sorted objects in\n-\t// memory. It is at least 1.\n+\t// concurrency is the maximum number of ToC windows that one flush has in\n+\t// progress. A ToC window in progress holds the sorted object of one builder at a\n+\t// time, so concurrency also bounds the sorted objects in memory. It is at\n+\t// least 1.",
+        "comment_created_at": "2026-11-30T13:45:55+00:00",
+        "comment_author": "pracucci",
+        "comment_body": "The unit of this limit is now the ToC, and the two builders of one ToC flush one after the other. The user-facing text still talks about data objects and was not updated:\n\n- `pkg/dataobj/builder/config.go:23-24` (the `FlushConcurrency` doc) and the flag text at `:110`\n- `docs/sources/shared/configuration.md` (`flush_concurrency`)\n\n\"The maximum number of data objects that one flush builds, uploads and indexes at the same time\" is still true as an upper bound. It misleads in two ways. A value above the number of ToCs in a flush gives no speed-up, even when there are more objects. And with late-log separation on, a ToC with two objects takes about twice as long to flush, so a single-tenant, single-window partition gets nothing from a value of 2.\n\nSuggestion: say that the limit counts ToCs (tenant and window), say that the objects of one ToC are built one after the other, and regenerate `configuration.md`. This field comment says \"ToC windows\" while the `flushAll` comment says \"ToCs\". One term would be clearer.",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "4641999390",
+    "pr_number": 26630,
+    "pr_file": "pkg/dataobj/metadata/prefetcher_cache_item.go",
+    "created_at": "2026-11-20T11:41:57+00:00",
+    "commented_code": "//\t\u250c\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u252c\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u252c\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2510\n //\t\u2502 version <1b> \u2502 codec <1b> \u2502 rawSize <uvarint> \u2502\n //\t\u251c\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2534\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2534\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2524\n-//\t\u2502 crc32(raw) <4b>                               \u2502\n+//\t\u2502 crc32(payload) <4b>                           \u2502",
+    "repo_full_name": "grafana/loki",
+    "discussion_comments": [
+      {
+        "comment_id": "4641999390",
+        "repo_full_name": "grafana/loki",
+        "pr_number": 26630,
+        "pr_file": "pkg/dataobj/metadata/prefetcher_cache_item.go",
+        "discussion_id": "4641999390",
+        "commented_code": "@@ -15,7 +15,7 @@ package metadata\n //\t\u250c\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u252c\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u252c\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2510\n //\t\u2502 version <1b> \u2502 codec <1b> \u2502 rawSize <uvarint> \u2502\n //\t\u251c\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2534\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2534\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2524\n-//\t\u2502 crc32(raw) <4b>                               \u2502\n+//\t\u2502 crc32(payload) <4b>                           \u2502",
+        "comment_created_at": "2026-11-20T11:41:57+00:00",
+        "comment_author": "benclive",
+        "comment_body": "I think payload needs defining after the wording changes.\nFrom the code, payload == raw bytes for uncompressed data, and payload == compressed bytes otherwise, but that isn't mentioned anywhere.",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "4642523295",
+        "repo_full_name": "grafana/loki",
+        "pr_number": 26630,
+        "pr_file": "pkg/dataobj/metadata/prefetcher_cache_item.go",
+        "discussion_id": "4641999390",
+        "commented_code": "@@ -15,7 +15,7 @@ package metadata\n //\t\u250c\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u252c\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u252c\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2510\n //\t\u2502 version <1b> \u2502 codec <1b> \u2502 rawSize <uvarint> \u2502\n //\t\u251c\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2534\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2534\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2524\n-//\t\u2502 crc32(raw) <4b>                               \u2502\n+//\t\u2502 crc32(payload) <4b>                           \u2502",
+        "comment_created_at": "2026-11-20T12:38:58+00:00",
+        "comment_author": "pracucci",
+        "comment_body": "Good catch. I added a `payload` bullet to the header comment in ff1a8a7f62. It is the raw bytes for codec 0 and one zstd frame of the raw bytes for codec 1. The `codec` bullet no longer defines it.",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "4597884643",
+    "pr_number": 26517,
+    "pr_file": "pkg/querier/dataobjread/reader.go",
+    "created_at": "2026-11-17T09:52:13+00:00",
+    "commented_code": "return err\n \t}\n \n-\tbuf := make([]logs.Record, batchSize)\n+\t// A panic in sendBatches drops the batch that it held. The garbage collector frees that\n+\t// batch, and the outer recover reports the panic itself.\n+\tbatch, err := r.sendBatches(ctx, reader, task, make([]logs.Record, batchSize))\n+\tif batch != nil {\n+\t\tr.batchPool.put(batch)\n+\t}\n+\treturn err\n+}\n+\n+// sendBatches reads the rows of reader into rows and sends one batch of records per Read call\n+// that returns rows. A send passes the batch to the consumer, which owns it from then on.\n+//\n+// When sendBatches fails after it took a batch from the pool and did not send it, it returns\n+// that batch, and the caller must return it to the pool. It never returns a batch that it sent,\n+// because the consumer could then read lines that a scan copies into the same memory.\n+func (r *LogReader) sendBatches(ctx context.Context, reader *logs.RowReader, task ReadTask, rows []logs.Record) (*readBatch, error) {\n \tfor {\n-\t\tn, readErr := reader.Read(ctx, buf)\n+\t\tn, readErr := reader.Read(ctx, rows)\n \t\tif readErr != nil && !errors.Is(readErr, io.EOF) {\n-\t\t\treturn readErr\n-\t\t}\n-\t\tbatch, err := task.records(buf[:n])\n-\t\tif err != nil {\n-\t\t\treturn err\n+\t\t\treturn nil, readErr\n \t\t}\n-\t\tif len(batch) > 0 {\n+\t\tif n > 0 {\n+\t\t\tbatch := r.batchPool.get()\n+\t\t\tif err := batch.fill(task, rows[:n]); err != nil {\n+\t\t\t\treturn batch, err\n+\t\t\t}\n \t\t\tselect {\n \t\t\tcase r.batches <- batch:\n \t\t\tcase <-ctx.Done():\n-\t\t\t\treturn ctx.Err()\n+\t\t\t\treturn batch, ctx.Err()\n \t\t\t}\n \t\t}\n \t\tif n == 0 && errors.Is(readErr, io.EOF) {\n-\t\t\treturn nil\n+\t\t\treturn nil, nil\n \t\t}\n \t}\n }\n \n func (r *LogReader) Next() bool {\n-\tfor {\n-\t\tif r.currPos+1 < len(r.currBatch) {\n+\tif r.currBatch != nil {\n+\t\tif r.currPos+1 < len(r.currBatch.records) {\n \t\t\tr.currPos++\n \t\t\treturn true\n \t\t}\n-\t\t// A failed scan is terminal, so stop instead of returning the batches queued before it.\n-\t\t// Checked once per batch, not per record, to keep the per-sample path cheap.\n-\t\tif err := r.Err(); err != nil {\n-\t\t\t// Stop the planner too: it must not keep planning objects for a query that has\n-\t\t\t// already failed.\n-\t\t\tr.tasks.Abort(err)\n-\t\t\treturn false\n-\t\t}\n-\t\tbatch, ok := <-r.batches\n-\t\tif !ok {\n-\t\t\treturn false\n-\t\t}\n-\t\tr.currBatch = batch\n-\t\tr.currPos = 0\n-\t\tif len(r.currBatch) > 0 {\n-\t\t\treturn true\n-\t\t}\n+\t\t// The lines of the batch are valid only until this call, so a scan may now reuse its\n+\t\t// line memory.\n+\t\tr.batchPool.put(r.currBatch)\n+\t\tr.currBatch = nil\n+\t}\n+\n+\t// A failed scan is terminal, so stop instead of returning the batches queued before it.\n+\t// Checked once per batch, not per record, to keep the per-sample path cheap.\n+\tif err := r.Err(); err != nil {\n+\t\t// Stop the planner too: it must not keep planning objects for a query that has\n+\t\t// already failed.\n+\t\tr.tasks.Abort(err)\n+\n+\t\t// The consumer reads no further batch, so free the pooled ones. Scans that are still\n+\t\t// running can refill the pool, and Close drains it again.\n+\t\tr.batchPool.drain()\n+\t\treturn false\n+\t}\n+\t// A scan sends only batches with records, so the new batch has a record at position 0.\n+\tbatch, ok := <-r.batches\n+\tif !ok {\n+\t\t// The channel closes only after every scan has exited. A scan returns an unsent batch to\n+\t\t// the pool, or drops it when it panics, so no batch is in use. Free the pooled batches\n+\t\t// now, because the closed reader can stay reachable until the query ends.\n+\t\tr.batchPool.drain()\n+\t\treturn false\n \t}\n+\tr.currBatch = batch\n+\tr.currPos = 0\n+\treturn true\n }\n \n // At returns the record the last Next fetched, so it panics unless Next returned true.",
+    "repo_full_name": "grafana/loki",
+    "discussion_comments": [
+      {
+        "comment_id": "4597884643",
+        "repo_full_name": "grafana/loki",
+        "pr_number": 26517,
+        "pr_file": "pkg/querier/dataobjread/reader.go",
+        "discussion_id": "4597884643",
+        "commented_code": "@@ -241,57 +251,84 @@ func (r *LogReader) runTask(ctx context.Context, task ReadTask, batchSize int) (\n \t\treturn err\n \t}\n \n-\tbuf := make([]logs.Record, batchSize)\n+\t// A panic in sendBatches drops the batch that it held. The garbage collector frees that\n+\t// batch, and the outer recover reports the panic itself.\n+\tbatch, err := r.sendBatches(ctx, reader, task, make([]logs.Record, batchSize))\n+\tif batch != nil {\n+\t\tr.batchPool.put(batch)\n+\t}\n+\treturn err\n+}\n+\n+// sendBatches reads the rows of reader into rows and sends one batch of records per Read call\n+// that returns rows. A send passes the batch to the consumer, which owns it from then on.\n+//\n+// When sendBatches fails after it took a batch from the pool and did not send it, it returns\n+// that batch, and the caller must return it to the pool. It never returns a batch that it sent,\n+// because the consumer could then read lines that a scan copies into the same memory.\n+func (r *LogReader) sendBatches(ctx context.Context, reader *logs.RowReader, task ReadTask, rows []logs.Record) (*readBatch, error) {\n \tfor {\n-\t\tn, readErr := reader.Read(ctx, buf)\n+\t\tn, readErr := reader.Read(ctx, rows)\n \t\tif readErr != nil && !errors.Is(readErr, io.EOF) {\n-\t\t\treturn readErr\n-\t\t}\n-\t\tbatch, err := task.records(buf[:n])\n-\t\tif err != nil {\n-\t\t\treturn err\n+\t\t\treturn nil, readErr\n \t\t}\n-\t\tif len(batch) > 0 {\n+\t\tif n > 0 {\n+\t\t\tbatch := r.batchPool.get()\n+\t\t\tif err := batch.fill(task, rows[:n]); err != nil {\n+\t\t\t\treturn batch, err\n+\t\t\t}\n \t\t\tselect {\n \t\t\tcase r.batches <- batch:\n \t\t\tcase <-ctx.Done():\n-\t\t\t\treturn ctx.Err()\n+\t\t\t\treturn batch, ctx.Err()\n \t\t\t}\n \t\t}\n \t\tif n == 0 && errors.Is(readErr, io.EOF) {\n-\t\t\treturn nil\n+\t\t\treturn nil, nil\n \t\t}\n \t}\n }\n \n func (r *LogReader) Next() bool {\n-\tfor {\n-\t\tif r.currPos+1 < len(r.currBatch) {\n+\tif r.currBatch != nil {\n+\t\tif r.currPos+1 < len(r.currBatch.records) {\n \t\t\tr.currPos++\n \t\t\treturn true\n \t\t}\n-\t\t// A failed scan is terminal, so stop instead of returning the batches queued before it.\n-\t\t// Checked once per batch, not per record, to keep the per-sample path cheap.\n-\t\tif err := r.Err(); err != nil {\n-\t\t\t// Stop the planner too: it must not keep planning objects for a query that has\n-\t\t\t// already failed.\n-\t\t\tr.tasks.Abort(err)\n-\t\t\treturn false\n-\t\t}\n-\t\tbatch, ok := <-r.batches\n-\t\tif !ok {\n-\t\t\treturn false\n-\t\t}\n-\t\tr.currBatch = batch\n-\t\tr.currPos = 0\n-\t\tif len(r.currBatch) > 0 {\n-\t\t\treturn true\n-\t\t}\n+\t\t// The lines of the batch are valid only until this call, so a scan may now reuse its\n+\t\t// line memory.\n+\t\tr.batchPool.put(r.currBatch)\n+\t\tr.currBatch = nil\n+\t}\n+\n+\t// A failed scan is terminal, so stop instead of returning the batches queued before it.\n+\t// Checked once per batch, not per record, to keep the per-sample path cheap.\n+\tif err := r.Err(); err != nil {\n+\t\t// Stop the planner too: it must not keep planning objects for a query that has\n+\t\t// already failed.\n+\t\tr.tasks.Abort(err)\n+\n+\t\t// The consumer reads no further batch, so free the pooled ones. Scans that are still\n+\t\t// running can refill the pool, and Close drains it again.\n+\t\tr.batchPool.drain()\n+\t\treturn false\n+\t}\n+\t// A scan sends only batches with records, so the new batch has a record at position 0.\n+\tbatch, ok := <-r.batches\n+\tif !ok {\n+\t\t// The channel closes only after every scan has exited. A scan returns an unsent batch to\n+\t\t// the pool, or drops it when it panics, so no batch is in use. Free the pooled batches\n+\t\t// now, because the closed reader can stay reachable until the query ends.\n+\t\tr.batchPool.drain()\n+\t\treturn false\n \t}\n+\tr.currBatch = batch\n+\tr.currPos = 0\n+\treturn true\n }\n \n // At returns the record the last Next fetched, so it panics unless Next returned true.",
+        "comment_created_at": "2026-11-17T09:52:13+00:00",
+        "comment_author": "pracucci",
+        "comment_body": "[nit]\u00a0We should document that all non-primitive values in the returned LogRecord are valid only until the next call to Next(). After that, their memory will be recycled.",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "4598346943",
+        "repo_full_name": "grafana/loki",
+        "pr_number": 26517,
+        "pr_file": "pkg/querier/dataobjread/reader.go",
+        "discussion_id": "4597884643",
+        "commented_code": "@@ -241,57 +251,84 @@ func (r *LogReader) runTask(ctx context.Context, task ReadTask, batchSize int) (\n \t\treturn err\n \t}\n \n-\tbuf := make([]logs.Record, batchSize)\n+\t// A panic in sendBatches drops the batch that it held. The garbage collector frees that\n+\t// batch, and the outer recover reports the panic itself.\n+\tbatch, err := r.sendBatches(ctx, reader, task, make([]logs.Record, batchSize))\n+\tif batch != nil {\n+\t\tr.batchPool.put(batch)\n+\t}\n+\treturn err\n+}\n+\n+// sendBatches reads the rows of reader into rows and sends one batch of records per Read call\n+// that returns rows. A send passes the batch to the consumer, which owns it from then on.\n+//\n+// When sendBatches fails after it took a batch from the pool and did not send it, it returns\n+// that batch, and the caller must return it to the pool. It never returns a batch that it sent,\n+// because the consumer could then read lines that a scan copies into the same memory.\n+func (r *LogReader) sendBatches(ctx context.Context, reader *logs.RowReader, task ReadTask, rows []logs.Record) (*readBatch, error) {\n \tfor {\n-\t\tn, readErr := reader.Read(ctx, buf)\n+\t\tn, readErr := reader.Read(ctx, rows)\n \t\tif readErr != nil && !errors.Is(readErr, io.EOF) {\n-\t\t\treturn readErr\n-\t\t}\n-\t\tbatch, err := task.records(buf[:n])\n-\t\tif err != nil {\n-\t\t\treturn err\n+\t\t\treturn nil, readErr\n \t\t}\n-\t\tif len(batch) > 0 {\n+\t\tif n > 0 {\n+\t\t\tbatch := r.batchPool.get()\n+\t\t\tif err := batch.fill(task, rows[:n]); err != nil {\n+\t\t\t\treturn batch, err\n+\t\t\t}\n \t\t\tselect {\n \t\t\tcase r.batches <- batch:\n \t\t\tcase <-ctx.Done():\n-\t\t\t\treturn ctx.Err()\n+\t\t\t\treturn batch, ctx.Err()\n \t\t\t}\n \t\t}\n \t\tif n == 0 && errors.Is(readErr, io.EOF) {\n-\t\t\treturn nil\n+\t\t\treturn nil, nil\n \t\t}\n \t}\n }\n \n func (r *LogReader) Next() bool {\n-\tfor {\n-\t\tif r.currPos+1 < len(r.currBatch) {\n+\tif r.currBatch != nil {\n+\t\tif r.currPos+1 < len(r.currBatch.records) {\n \t\t\tr.currPos++\n \t\t\treturn true\n \t\t}\n-\t\t// A failed scan is terminal, so stop instead of returning the batches queued before it.\n-\t\t// Checked once per batch, not per record, to keep the per-sample path cheap.\n-\t\tif err := r.Err(); err != nil {\n-\t\t\t// Stop the planner too: it must not keep planning objects for a query that has\n-\t\t\t// already failed.\n-\t\t\tr.tasks.Abort(err)\n-\t\t\treturn false\n-\t\t}\n-\t\tbatch, ok := <-r.batches\n-\t\tif !ok {\n-\t\t\treturn false\n-\t\t}\n-\t\tr.currBatch = batch\n-\t\tr.currPos = 0\n-\t\tif len(r.currBatch) > 0 {\n-\t\t\treturn true\n-\t\t}\n+\t\t// The lines of the batch are valid only until this call, so a scan may now reuse its\n+\t\t// line memory.\n+\t\tr.batchPool.put(r.currBatch)\n+\t\tr.currBatch = nil\n+\t}\n+\n+\t// A failed scan is terminal, so stop instead of returning the batches queued before it.\n+\t// Checked once per batch, not per record, to keep the per-sample path cheap.\n+\tif err := r.Err(); err != nil {\n+\t\t// Stop the planner too: it must not keep planning objects for a query that has\n+\t\t// already failed.\n+\t\tr.tasks.Abort(err)\n+\n+\t\t// The consumer reads no further batch, so free the pooled ones. Scans that are still\n+\t\t// running can refill the pool, and Close drains it again.\n+\t\tr.batchPool.drain()\n+\t\treturn false\n+\t}\n+\t// A scan sends only batches with records, so the new batch has a record at position 0.\n+\tbatch, ok := <-r.batches\n+\tif !ok {\n+\t\t// The channel closes only after every scan has exited. A scan returns an unsent batch to\n+\t\t// the pool, or drops it when it panics, so no batch is in use. Free the pooled batches\n+\t\t// now, because the closed reader can stay reachable until the query ends.\n+\t\tr.batchPool.drain()\n+\t\treturn false\n \t}\n+\tr.currBatch = batch\n+\tr.currPos = 0\n+\treturn true\n }\n \n // At returns the record the last Next fetched, so it panics unless Next returned true.",
+        "comment_created_at": "2026-11-17T10:33:19+00:00",
+        "comment_author": "benclive",
+        "comment_body": "Addressed in https://github.com/grafana/loki/pull/26517/commits/b03894c4eebc5494122d909333a923c46a9c0355",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "4562355180",
+    "pr_number": 26431,
+    "pr_file": "pkg/dataobj/deletion/file_list_format.go",
+    "created_at": "2026-11-13T10:47:36+00:00",
+    "commented_code": "var ErrMalformedFileList = errors.New(\"malformed file list\")\n \n // fileListVersion is the version of the stored format that this package\n-// writes and reads.\n-const fileListVersion = 1\n+// writes and reads. The paths of the list are the objects of the tenant that\n+// no ToC could reach.\n+//\n+// Older binaries wrote version 1 lists, whose paths are every object of the\n+// tenant. Each side rejects the other version as malformed. So a sweep never",
+    "repo_full_name": "grafana/loki",
+    "discussion_comments": [
+      {
+        "comment_id": "4562355180",
+        "repo_full_name": "grafana/loki",
+        "pr_number": 26431,
+        "pr_file": "pkg/dataobj/deletion/file_list_format.go",
+        "discussion_id": "4562355180",
+        "commented_code": "@@ -21,8 +21,14 @@ import (\n var ErrMalformedFileList = errors.New(\"malformed file list\")\n \n // fileListVersion is the version of the stored format that this package\n-// writes and reads.\n-const fileListVersion = 1\n+// writes and reads. The paths of the list are the objects of the tenant that\n+// no ToC could reach.\n+//\n+// Older binaries wrote version 1 lists, whose paths are every object of the\n+// tenant. Each side rejects the other version as malformed. So a sweep never",
+        "comment_created_at": "2026-11-13T10:47:36+00:00",
+        "comment_author": "pracucci",
+        "comment_body": "[nit]\u00a0not sure it's worth documenting how every older version was behaving. I think we could just say that the sweeper ignores any old version and only works with the latest version. ",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "4564073915",
+        "repo_full_name": "grafana/loki",
+        "pr_number": 26431,
+        "pr_file": "pkg/dataobj/deletion/file_list_format.go",
+        "discussion_id": "4562355180",
+        "commented_code": "@@ -21,8 +21,14 @@ import (\n var ErrMalformedFileList = errors.New(\"malformed file list\")\n \n // fileListVersion is the version of the stored format that this package\n-// writes and reads.\n-const fileListVersion = 1\n+// writes and reads. The paths of the list are the objects of the tenant that\n+// no ToC could reach.\n+//\n+// Older binaries wrote version 1 lists, whose paths are every object of the\n+// tenant. Each side rejects the other version as malformed. So a sweep never",
+        "comment_created_at": "2026-11-13T13:48:54+00:00",
+        "comment_author": "benclive",
+        "comment_body": "Addressed in https://github.com/grafana/loki/pull/26431/commits/8ff3caeef9ecd005dbd296ddb9ccc88554741c3d",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "4497431511",
+    "pr_number": 26252,
+    "pr_file": "pkg/logql/syntax/lex.go",
+    "created_at": "2026-11-06T20:48:29+00:00",
+    "commented_code": "return tok\n \t}\n \n+\t// Only an identifier is an identifier. A character that starts no token used to be returned as",
+    "repo_full_name": "grafana/loki",
+    "discussion_comments": [
+      {
+        "comment_id": "4497431511",
+        "repo_full_name": "grafana/loki",
+        "pr_number": 26252,
+        "pr_file": "pkg/logql/syntax/lex.go",
+        "discussion_id": "4497431511",
+        "commented_code": "@@ -250,6 +251,14 @@ func (l *lexer) Lex(lval *syntaxSymType) int {\n \t\treturn tok\n \t}\n \n+\t// Only an identifier is an identifier. A character that starts no token used to be returned as",
+        "comment_created_at": "2026-11-06T20:48:29+00:00",
+        "comment_author": "trevorwhitney",
+        "comment_body": "\"starts no token\" reads funny to me. \"doesn't start a token\"? I also think in general these types of examples should be captured in tests (as you do), and not in comments, because it's unnecessary extra mental bandwidth the think about how the system used to work.",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "4555849255",
+        "repo_full_name": "grafana/loki",
+        "pr_number": 26252,
+        "pr_file": "pkg/logql/syntax/lex.go",
+        "discussion_id": "4497431511",
+        "commented_code": "@@ -250,6 +251,14 @@ func (l *lexer) Lex(lval *syntaxSymType) int {\n \t\treturn tok\n \t}\n \n+\t// Only an identifier is an identifier. A character that starts no token used to be returned as",
+        "comment_created_at": "2026-11-12T20:19:54+00:00",
+        "comment_author": "spiridonov",
+        "comment_body": "removed comments",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "4548164957",
+    "pr_number": 26405,
+    "pr_file": "pkg/dataobj/metastore/reachable.go",
+    "created_at": "2026-11-12T08:42:48+00:00",
+    "commented_code": "+package metastore\n+\n+import (\n+\t\"bytes\"\n+\t\"context\"\n+\t\"errors\"\n+\t\"fmt\"\n+\t\"io\"\n+\t\"path\"\n+\t\"slices\"\n+\t\"strings\"\n+\t\"sync\"\n+\t\"time\"\n+\n+\t\"github.com/apache/arrow-go/v18/arrow\"\n+\t\"github.com/apache/arrow-go/v18/arrow/array\"\n+\t\"github.com/grafana/dskit/tenant\"\n+\t\"github.com/thanos-io/objstore\"\n+\t\"golang.org/x/sync/errgroup\"\n+\n+\t\"github.com/grafana/loki/v3/pkg/dataobj\"\n+\t\"github.com/grafana/loki/v3/pkg/dataobj/sections/indexpointers\"\n+\t\"github.com/grafana/loki/v3/pkg/dataobj/sections/postings\"\n+\t\"github.com/grafana/loki/v3/pkg/dataobj/sections/stats\"\n+\t\"github.com/grafana/loki/v3/pkg/dataobj/sections/watermarks\"\n+)\n+\n+// reachableIndexPrefetchBytes is the size of the first request that\n+// ReachableObjects makes for an index object. The request usually holds the\n+// whole metadata, so one request opens the object.\n+const reachableIndexPrefetchBytes = 64 << 10\n+\n+// ListTableOfContentsWindows returns the windows that have a ToC directory in\n+// bucket, sorted. bucket is the index storage, as [NewIndexBucket] returns it.\n+//\n+// It skips the legacy shared ToC files at tocs/<window>.toc. No reader uses\n+// them, because each tenant has its own ToC for each window.",
+    "repo_full_name": "grafana/loki",
+    "discussion_comments": [
+      {
+        "comment_id": "4548164957",
+        "repo_full_name": "grafana/loki",
+        "pr_number": 26405,
+        "pr_file": "pkg/dataobj/metastore/reachable.go",
+        "discussion_id": "4548164957",
+        "commented_code": "@@ -0,0 +1,354 @@\n+package metastore\n+\n+import (\n+\t\"bytes\"\n+\t\"context\"\n+\t\"errors\"\n+\t\"fmt\"\n+\t\"io\"\n+\t\"path\"\n+\t\"slices\"\n+\t\"strings\"\n+\t\"sync\"\n+\t\"time\"\n+\n+\t\"github.com/apache/arrow-go/v18/arrow\"\n+\t\"github.com/apache/arrow-go/v18/arrow/array\"\n+\t\"github.com/grafana/dskit/tenant\"\n+\t\"github.com/thanos-io/objstore\"\n+\t\"golang.org/x/sync/errgroup\"\n+\n+\t\"github.com/grafana/loki/v3/pkg/dataobj\"\n+\t\"github.com/grafana/loki/v3/pkg/dataobj/sections/indexpointers\"\n+\t\"github.com/grafana/loki/v3/pkg/dataobj/sections/postings\"\n+\t\"github.com/grafana/loki/v3/pkg/dataobj/sections/stats\"\n+\t\"github.com/grafana/loki/v3/pkg/dataobj/sections/watermarks\"\n+)\n+\n+// reachableIndexPrefetchBytes is the size of the first request that\n+// ReachableObjects makes for an index object. The request usually holds the\n+// whole metadata, so one request opens the object.\n+const reachableIndexPrefetchBytes = 64 << 10\n+\n+// ListTableOfContentsWindows returns the windows that have a ToC directory in\n+// bucket, sorted. bucket is the index storage, as [NewIndexBucket] returns it.\n+//\n+// It skips the legacy shared ToC files at tocs/<window>.toc. No reader uses\n+// them, because each tenant has its own ToC for each window.",
+        "comment_created_at": "2026-11-12T08:42:48+00:00",
+        "comment_author": "pracucci",
+        "comment_body": "[nit]\u00a0is there still code around about it? What if we remove any reference related to it, including this comment? I think code comments should just explain how the system works today, not how it was working in the past, if there's no support for that anymore.",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "4549454884",
+        "repo_full_name": "grafana/loki",
+        "pr_number": 26405,
+        "pr_file": "pkg/dataobj/metastore/reachable.go",
+        "discussion_id": "4548164957",
+        "commented_code": "@@ -0,0 +1,354 @@\n+package metastore\n+\n+import (\n+\t\"bytes\"\n+\t\"context\"\n+\t\"errors\"\n+\t\"fmt\"\n+\t\"io\"\n+\t\"path\"\n+\t\"slices\"\n+\t\"strings\"\n+\t\"sync\"\n+\t\"time\"\n+\n+\t\"github.com/apache/arrow-go/v18/arrow\"\n+\t\"github.com/apache/arrow-go/v18/arrow/array\"\n+\t\"github.com/grafana/dskit/tenant\"\n+\t\"github.com/thanos-io/objstore\"\n+\t\"golang.org/x/sync/errgroup\"\n+\n+\t\"github.com/grafana/loki/v3/pkg/dataobj\"\n+\t\"github.com/grafana/loki/v3/pkg/dataobj/sections/indexpointers\"\n+\t\"github.com/grafana/loki/v3/pkg/dataobj/sections/postings\"\n+\t\"github.com/grafana/loki/v3/pkg/dataobj/sections/stats\"\n+\t\"github.com/grafana/loki/v3/pkg/dataobj/sections/watermarks\"\n+)\n+\n+// reachableIndexPrefetchBytes is the size of the first request that\n+// ReachableObjects makes for an index object. The request usually holds the\n+// whole metadata, so one request opens the object.\n+const reachableIndexPrefetchBytes = 64 << 10\n+\n+// ListTableOfContentsWindows returns the windows that have a ToC directory in\n+// bucket, sorted. bucket is the index storage, as [NewIndexBucket] returns it.\n+//\n+// It skips the legacy shared ToC files at tocs/<window>.toc. No reader uses\n+// them, because each tenant has its own ToC for each window.",
+        "comment_created_at": "2026-11-12T10:54:18+00:00",
+        "comment_author": "benclive",
+        "comment_body": "Addressed in https://github.com/grafana/loki/pull/26405/commits/4b5aaad6d6c28e826267437ec040a316b60647bc",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "4523255463",
+    "pr_number": 26374,
+    "pr_file": "pkg/dataobj/sections/indexpointers/builder.go",
+    "created_at": "2026-11-10T09:35:04+00:00",
+    "commented_code": "func (b *Builder) Type() dataobj.SectionType { return sectionType }\n \n // Append adds a new index pointer to the builder.\n-func (b *Builder) Append(path string, startTs time.Time, endTs time.Time) {\n-\tp := &IndexPointer{\n-\t\tPath:    path,\n-\t\tStartTs: startTs.UTC(),\n-\t\tEndTs:   endTs.UTC(),\n+func (b *Builder) Append(pointer IndexPointer) {\n+\tpointer.StartTs = pointer.StartTs.UTC()\n+\tpointer.EndTs = pointer.EndTs.UTC()\n+\tb.indexPointers = append(b.indexPointers, &pointer)\n+\n+\tif keys := pointer.PostingKeys; keys != nil {",
+    "repo_full_name": "grafana/loki",
+    "discussion_comments": [
+      {
+        "comment_id": "4523255463",
+        "repo_full_name": "grafana/loki",
+        "pr_number": 26374,
+        "pr_file": "pkg/dataobj/sections/indexpointers/builder.go",
+        "discussion_id": "4523255463",
+        "commented_code": "@@ -62,13 +89,15 @@ func (b *Builder) Tenant() string { return b.tenant }\n func (b *Builder) Type() dataobj.SectionType { return sectionType }\n \n // Append adds a new index pointer to the builder.\n-func (b *Builder) Append(path string, startTs time.Time, endTs time.Time) {\n-\tp := &IndexPointer{\n-\t\tPath:    path,\n-\t\tStartTs: startTs.UTC(),\n-\t\tEndTs:   endTs.UTC(),\n+func (b *Builder) Append(pointer IndexPointer) {\n+\tpointer.StartTs = pointer.StartTs.UTC()\n+\tpointer.EndTs = pointer.EndTs.UTC()\n+\tb.indexPointers = append(b.indexPointers, &pointer)\n+\n+\tif keys := pointer.PostingKeys; keys != nil {",
+        "comment_created_at": "2026-11-10T09:35:04+00:00",
+        "comment_author": "pracucci",
+        "comment_body": "Now `Append()` keeps a references to the input `pointer`'s `PostingsKeys` and `ShardLayout`. If the caller modify them in place we'll have nasty bugs. We should at least document this behaviour in `Append()` function doc.",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "4524087011",
+        "repo_full_name": "grafana/loki",
+        "pr_number": 26374,
+        "pr_file": "pkg/dataobj/sections/indexpointers/builder.go",
+        "discussion_id": "4523255463",
+        "commented_code": "@@ -62,13 +89,15 @@ func (b *Builder) Tenant() string { return b.tenant }\n func (b *Builder) Type() dataobj.SectionType { return sectionType }\n \n // Append adds a new index pointer to the builder.\n-func (b *Builder) Append(path string, startTs time.Time, endTs time.Time) {\n-\tp := &IndexPointer{\n-\t\tPath:    path,\n-\t\tStartTs: startTs.UTC(),\n-\t\tEndTs:   endTs.UTC(),\n+func (b *Builder) Append(pointer IndexPointer) {\n+\tpointer.StartTs = pointer.StartTs.UTC()\n+\tpointer.EndTs = pointer.EndTs.UTC()\n+\tb.indexPointers = append(b.indexPointers, &pointer)\n+\n+\tif keys := pointer.PostingKeys; keys != nil {",
+        "comment_created_at": "2026-11-10T11:03:51+00:00",
+        "comment_author": "benclive",
+        "comment_body": "Addressed in https://github.com/grafana/loki/pull/26374/commits/05ad9099b593512ae6f1536ffccb6fb8dc8c9a67",
+        "pr_file_module": null
+      }
+    ]
+  }
+]

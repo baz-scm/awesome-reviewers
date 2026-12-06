@@ -1,0 +1,488 @@
+[
+  {
+    "discussion_id": "4802419374",
+    "pr_number": 26939,
+    "pr_file": "pkg/dataobj/metastore/object.go",
+    "created_at": "2026-12-04T16:14:02+00:00",
+    "commented_code": "return sections, int(sp.stats().ReadRows), nil\n }\n \n+// SectionsFromIndexRun lists the logs sections of one index run that hold a stream that req\n+// selects. The sections are in the order of the path of their data object and their section index.\n+// The context must carry exactly one tenant ID.\n+//\n+// run holds the index objects of one index run, and the method reads them as one index. run must\n+// hold every index object of the index run that can hold a posting that req reads. The method\n+// does not check this. If run misses such an index object, the result can be wrong and the method\n+// returns no error.\n+//\n+// It also returns readRows, the number of streams that the sections list. A stream that is in\n+// several sections counts once for each section.\n+//\n+// It does not cache its result. The result is a subset of what [ObjectMetastore.Sections] lists\n+// for req. A section can list fewer streams, and can have a narrower time range.\n+//\n+// It returns no section and no error when no index object of run has a postings section of the\n+// tenant.\n+//\n+// It returns an error that wraps [ErrInvalidRequest] when the context, req or run is invalid.\n+//\n+// It returns an error that wraps [ErrCorruptIndex] when a label row has an invalid shard bucket\n+// span. It returns an error that wraps [streams.ErrMixedShardLayouts] when two index objects of\n+// run record different shard layouts. It returns an error that wraps indexobj.ErrMixedLayouts\n+// when one index object records different shard layouts.\n+//\n+// It also returns an error when a postings section with label rows lacks a valid shard bucket\n+// span column. It returns an error when a read fails.\n+//\n+// SectionsFromIndexRun is safe for concurrent use.\n+func (m *ObjectMetastore) SectionsFromIndexRun(ctx context.Context, req SectionsRequest, run []IndexEntry) (sections []SectionStreams, readRows int, err error) {\n+\tif err := validateSectionsFromIndexRunRequest(req, run); err != nil {\n+\t\treturn nil, 0, fmt.Errorf(\"%w: %w\", ErrInvalidRequest, err)\n+\t}\n+\ttenantID, err := tenant.TenantID(ctx)\n+\tif err != nil {\n+\t\treturn nil, 0, fmt.Errorf(\"%w: extracting org ID: %w\", ErrInvalidRequest, err)\n+\t}\n+\n+\t// indexRun.String names only a valid run. The checks above reject an empty run. They also\n+\t// reject a run of several entries that are in different index runs or in no index run. So their\n+\t// errors do not name the run. The errors below name it.\n+\tdefer func() {\n+\t\tif err != nil {\n+\t\t\tsections, readRows = nil, 0\n+\t\t\terr = fmt.Errorf(\"resolving %s: %w\", indexRun{entries: run}, err)\n+\t\t}\n+\t}()\n+\n+\tobjects, err := m.openIndexObjects(ctx, run, indexPrefetchBytes)\n+\tif err != nil {\n+\t\treturn nil, 0, err\n+\t}\n+\n+\tmatchingPostings, matchingIndexes := postingsSectionsOf(objects, tenantID)\n+\tif len(matchingPostings) == 0 {\n+\t\treturn nil, 0, nil\n+\t}\n+\n+\topened, layouts, err := openPostingsFromIndexRun(ctx, tenantID, matchingPostings, matchingIndexes)\n+\tif err != nil {\n+\t\treturn nil, 0, err\n+\t}\n+\tlayout, err := streams.CommonShardLayout(layouts)\n+\tif err != nil {\n+\t\treturn nil, 0, err\n+\t}\n+\n+\tselector := newBucketedStreamSelector(req.Matchers, req.Predicates)\n+\tif err := selector.open(ctx, opened, maxConcurrentSectionOpens); err != nil {\n+\t\treturn nil, 0, fmt.Errorf(\"opening postings readers: %w\", err)\n+\t}\n+\tdefer func() { err = errors.Join(err, selector.close()) }()\n+\n+\tmatches, err := selector.scanBucketedRows(ctx, layout)\n+\tif err != nil {\n+\t\treturn nil, 0, err\n+\t}\n+\tadmissions, err := selector.scanPredicateAdmissions(ctx)\n+\tif err != nil {\n+\t\treturn nil, 0, err\n+\t}\n+\tsections, err = matches.sectionStreams(admissions, req.StreamHashRange, newRequestTimeWindow(req.Start, req.End))\n+\tif err != nil {\n+\t\treturn nil, 0, err\n+\t}\n+\n+\tfor _, section := range sections {\n+\t\treadRows += section.StreamBitmap.SetCount()",
+    "repo_full_name": "grafana/loki",
+    "discussion_comments": [
+      {
+        "comment_id": "4802419374",
+        "repo_full_name": "grafana/loki",
+        "pr_number": 26939,
+        "pr_file": "pkg/dataobj/metastore/object.go",
+        "discussion_id": "4802419374",
+        "commented_code": "@@ -700,6 +705,98 @@ func (m *ObjectMetastore) readIndexSections(ctx context.Context, req SectionsReq\n \treturn sections, int(sp.stats().ReadRows), nil\n }\n \n+// SectionsFromIndexRun lists the logs sections of one index run that hold a stream that req\n+// selects. The sections are in the order of the path of their data object and their section index.\n+// The context must carry exactly one tenant ID.\n+//\n+// run holds the index objects of one index run, and the method reads them as one index. run must\n+// hold every index object of the index run that can hold a posting that req reads. The method\n+// does not check this. If run misses such an index object, the result can be wrong and the method\n+// returns no error.\n+//\n+// It also returns readRows, the number of streams that the sections list. A stream that is in\n+// several sections counts once for each section.\n+//\n+// It does not cache its result. The result is a subset of what [ObjectMetastore.Sections] lists\n+// for req. A section can list fewer streams, and can have a narrower time range.\n+//\n+// It returns no section and no error when no index object of run has a postings section of the\n+// tenant.\n+//\n+// It returns an error that wraps [ErrInvalidRequest] when the context, req or run is invalid.\n+//\n+// It returns an error that wraps [ErrCorruptIndex] when a label row has an invalid shard bucket\n+// span. It returns an error that wraps [streams.ErrMixedShardLayouts] when two index objects of\n+// run record different shard layouts. It returns an error that wraps indexobj.ErrMixedLayouts\n+// when one index object records different shard layouts.\n+//\n+// It also returns an error when a postings section with label rows lacks a valid shard bucket\n+// span column. It returns an error when a read fails.\n+//\n+// SectionsFromIndexRun is safe for concurrent use.\n+func (m *ObjectMetastore) SectionsFromIndexRun(ctx context.Context, req SectionsRequest, run []IndexEntry) (sections []SectionStreams, readRows int, err error) {\n+\tif err := validateSectionsFromIndexRunRequest(req, run); err != nil {\n+\t\treturn nil, 0, fmt.Errorf(\"%w: %w\", ErrInvalidRequest, err)\n+\t}\n+\ttenantID, err := tenant.TenantID(ctx)\n+\tif err != nil {\n+\t\treturn nil, 0, fmt.Errorf(\"%w: extracting org ID: %w\", ErrInvalidRequest, err)\n+\t}\n+\n+\t// indexRun.String names only a valid run. The checks above reject an empty run. They also\n+\t// reject a run of several entries that are in different index runs or in no index run. So their\n+\t// errors do not name the run. The errors below name it.\n+\tdefer func() {\n+\t\tif err != nil {\n+\t\t\tsections, readRows = nil, 0\n+\t\t\terr = fmt.Errorf(\"resolving %s: %w\", indexRun{entries: run}, err)\n+\t\t}\n+\t}()\n+\n+\tobjects, err := m.openIndexObjects(ctx, run, indexPrefetchBytes)\n+\tif err != nil {\n+\t\treturn nil, 0, err\n+\t}\n+\n+\tmatchingPostings, matchingIndexes := postingsSectionsOf(objects, tenantID)\n+\tif len(matchingPostings) == 0 {\n+\t\treturn nil, 0, nil\n+\t}\n+\n+\topened, layouts, err := openPostingsFromIndexRun(ctx, tenantID, matchingPostings, matchingIndexes)\n+\tif err != nil {\n+\t\treturn nil, 0, err\n+\t}\n+\tlayout, err := streams.CommonShardLayout(layouts)\n+\tif err != nil {\n+\t\treturn nil, 0, err\n+\t}\n+\n+\tselector := newBucketedStreamSelector(req.Matchers, req.Predicates)\n+\tif err := selector.open(ctx, opened, maxConcurrentSectionOpens); err != nil {\n+\t\treturn nil, 0, fmt.Errorf(\"opening postings readers: %w\", err)\n+\t}\n+\tdefer func() { err = errors.Join(err, selector.close()) }()\n+\n+\tmatches, err := selector.scanBucketedRows(ctx, layout)\n+\tif err != nil {\n+\t\treturn nil, 0, err\n+\t}\n+\tadmissions, err := selector.scanPredicateAdmissions(ctx)\n+\tif err != nil {\n+\t\treturn nil, 0, err\n+\t}\n+\tsections, err = matches.sectionStreams(admissions, req.StreamHashRange, newRequestTimeWindow(req.Start, req.End))\n+\tif err != nil {\n+\t\treturn nil, 0, err\n+\t}\n+\n+\tfor _, section := range sections {\n+\t\treadRows += section.StreamBitmap.SetCount()",
+        "comment_created_at": "2026-12-04T16:14:02+00:00",
+        "comment_author": "benclive",
+        "comment_body": "Isn't this a stream count rather than a row count? ",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "4802893684",
+        "repo_full_name": "grafana/loki",
+        "pr_number": 26939,
+        "pr_file": "pkg/dataobj/metastore/object.go",
+        "discussion_id": "4802419374",
+        "commented_code": "@@ -700,6 +705,98 @@ func (m *ObjectMetastore) readIndexSections(ctx context.Context, req SectionsReq\n \treturn sections, int(sp.stats().ReadRows), nil\n }\n \n+// SectionsFromIndexRun lists the logs sections of one index run that hold a stream that req\n+// selects. The sections are in the order of the path of their data object and their section index.\n+// The context must carry exactly one tenant ID.\n+//\n+// run holds the index objects of one index run, and the method reads them as one index. run must\n+// hold every index object of the index run that can hold a posting that req reads. The method\n+// does not check this. If run misses such an index object, the result can be wrong and the method\n+// returns no error.\n+//\n+// It also returns readRows, the number of streams that the sections list. A stream that is in\n+// several sections counts once for each section.\n+//\n+// It does not cache its result. The result is a subset of what [ObjectMetastore.Sections] lists\n+// for req. A section can list fewer streams, and can have a narrower time range.\n+//\n+// It returns no section and no error when no index object of run has a postings section of the\n+// tenant.\n+//\n+// It returns an error that wraps [ErrInvalidRequest] when the context, req or run is invalid.\n+//\n+// It returns an error that wraps [ErrCorruptIndex] when a label row has an invalid shard bucket\n+// span. It returns an error that wraps [streams.ErrMixedShardLayouts] when two index objects of\n+// run record different shard layouts. It returns an error that wraps indexobj.ErrMixedLayouts\n+// when one index object records different shard layouts.\n+//\n+// It also returns an error when a postings section with label rows lacks a valid shard bucket\n+// span column. It returns an error when a read fails.\n+//\n+// SectionsFromIndexRun is safe for concurrent use.\n+func (m *ObjectMetastore) SectionsFromIndexRun(ctx context.Context, req SectionsRequest, run []IndexEntry) (sections []SectionStreams, readRows int, err error) {\n+\tif err := validateSectionsFromIndexRunRequest(req, run); err != nil {\n+\t\treturn nil, 0, fmt.Errorf(\"%w: %w\", ErrInvalidRequest, err)\n+\t}\n+\ttenantID, err := tenant.TenantID(ctx)\n+\tif err != nil {\n+\t\treturn nil, 0, fmt.Errorf(\"%w: extracting org ID: %w\", ErrInvalidRequest, err)\n+\t}\n+\n+\t// indexRun.String names only a valid run. The checks above reject an empty run. They also\n+\t// reject a run of several entries that are in different index runs or in no index run. So their\n+\t// errors do not name the run. The errors below name it.\n+\tdefer func() {\n+\t\tif err != nil {\n+\t\t\tsections, readRows = nil, 0\n+\t\t\terr = fmt.Errorf(\"resolving %s: %w\", indexRun{entries: run}, err)\n+\t\t}\n+\t}()\n+\n+\tobjects, err := m.openIndexObjects(ctx, run, indexPrefetchBytes)\n+\tif err != nil {\n+\t\treturn nil, 0, err\n+\t}\n+\n+\tmatchingPostings, matchingIndexes := postingsSectionsOf(objects, tenantID)\n+\tif len(matchingPostings) == 0 {\n+\t\treturn nil, 0, nil\n+\t}\n+\n+\topened, layouts, err := openPostingsFromIndexRun(ctx, tenantID, matchingPostings, matchingIndexes)\n+\tif err != nil {\n+\t\treturn nil, 0, err\n+\t}\n+\tlayout, err := streams.CommonShardLayout(layouts)\n+\tif err != nil {\n+\t\treturn nil, 0, err\n+\t}\n+\n+\tselector := newBucketedStreamSelector(req.Matchers, req.Predicates)\n+\tif err := selector.open(ctx, opened, maxConcurrentSectionOpens); err != nil {\n+\t\treturn nil, 0, fmt.Errorf(\"opening postings readers: %w\", err)\n+\t}\n+\tdefer func() { err = errors.Join(err, selector.close()) }()\n+\n+\tmatches, err := selector.scanBucketedRows(ctx, layout)\n+\tif err != nil {\n+\t\treturn nil, 0, err\n+\t}\n+\tadmissions, err := selector.scanPredicateAdmissions(ctx)\n+\tif err != nil {\n+\t\treturn nil, 0, err\n+\t}\n+\tsections, err = matches.sectionStreams(admissions, req.StreamHashRange, newRequestTimeWindow(req.Start, req.End))\n+\tif err != nil {\n+\t\treturn nil, 0, err\n+\t}\n+\n+\tfor _, section := range sections {\n+\t\treadRows += section.StreamBitmap.SetCount()",
+        "comment_created_at": "2026-12-04T16:51:50+00:00",
+        "comment_author": "pracucci",
+        "comment_body": "You're right. The method does not read rows of that shape. It sums the streams of each section, and a stream in several sections counts once per section. That is the same number as `ReadRows` of the postings reader, so `Sections` can keep the same metric. I renamed the result to `listedStreams` to match what the doc says. Addressed in 4565a3524e.\n",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "4802792622",
+    "pr_number": 26942,
+    "pr_file": "pkg/engine/compactor/retention.go",
+    "created_at": "2026-12-04T16:43:25+00:00",
+    "commented_code": "+package compactor\n+\n+import (\n+\t\"context\"\n+\t\"fmt\"\n+\t\"time\"\n+\n+\t\"github.com/go-kit/log\"\n+\t\"github.com/go-kit/log/level\"\n+\t\"github.com/grafana/dskit/backoff\"\n+\t\"github.com/prometheus/client_golang/prometheus\"\n+\t\"github.com/thanos-io/objstore\"\n+\n+\t\"github.com/grafana/loki/v3/pkg/dataobj/deletion\"\n+\t\"github.com/grafana/loki/v3/pkg/dataobj/metastore\"\n+\t\"github.com/grafana/loki/v3/pkg/engine/internal/planner/physical\"\n+)\n+\n+// retentionLeadMinutes is how many minutes before the deletion sweep of a\n+// tenant its retention task runs. So the sweep that follows already finds the\n+// objects of the deleted ToCs unreachable.\n+const retentionLeadMinutes = 5\n+\n+// retentionScheduler dispatches one retention task per enabled tenant every\n+// hour, retentionLeadMinutes before the deletion sweep of the tenant.\n+//\n+// A window expires every 12 hours, so most hourly tasks delete nothing. A\n+// failed task does not run again until the next hour, and that task also\n+// deletes the ToCs that the failed task did not delete.\n+//\n+// retentionScheduler is safe for concurrent use.\n+type retentionScheduler struct {\n+\tlogger log.Logger\n+\t// dataBucket is the root of the data object storage. discover lists the\n+\t// tenants with compacted objects in it.\n+\tdataBucket objstore.BucketReader\n+\t// indexBucket is the index storage. discover lists the tenants with recent\n+\t// ToCs in it.\n+\tindexBucket objstore.BucketReader\n+\tlimits      Limits\n+\tdispatcher  *planDispatcher\n+\t// deleteExpired makes the tasks delete the expired ToCs.\n+\tdeleteExpired bool\n+\t// slots holds one token for each task that runs. Its capacity caps the\n+\t// tasks that run at the same time, across all tenants.\n+\tslots chan struct{}\n+\tclock func() time.Time\n+\tsleep func(ctx context.Context, d time.Duration)\n+}\n+\n+// newRetentionScheduler returns a retentionScheduler that runs plans with run.\n+// It counts task attempts in attempts, with the actor \"retention\".\n+func newRetentionScheduler(\n+\tcfg RetentionConfig,\n+\tlogger log.Logger,\n+\tdataBucket objstore.BucketReader,\n+\tindexBucket objstore.BucketReader,\n+\tlimits Limits,\n+\trun runFunc,\n+\tattempts *prometheus.CounterVec,\n+) *retentionScheduler {\n+\treturn &retentionScheduler{\n+\t\tlogger:      logger,\n+\t\tdataBucket:  dataBucket,\n+\t\tindexBucket: indexBucket,\n+\t\tlimits:      limits,\n+\t\t// The next hourly task is the retry, so the dispatcher does not\n+\t\t// retry.\n+\t\tdispatcher:    newPlanDispatcher(logger, run, 1, 0, backoff.Config{}, attempts),\n+\t\tdeleteExpired: !cfg.DryRun,\n+\t\tslots:         make(chan struct{}, cfg.MaxConcurrentTasks),\n+\t\tclock:         time.Now,\n+\t\tsleep:         sleepUntil,\n+\t}\n+}\n+\n+// supervisor returns a tenantsSupervisor that keeps one retention loop\n+// running for each discovered tenant that enabled accepts. It discovers\n+// tenants every pollInterval.\n+func (s *retentionScheduler) supervisor(pollInterval time.Duration) *tenantsSupervisor {\n+\treturn newTenantsSupervisor(s.logger, pollInterval, s.discover, s.enabled, s.runTenant)\n+}\n+\n+// discover returns the tenants with compacted objects or with a ToC in the\n+// current or the previous window.\n+//\n+// The compacted objects find a tenant that stopped writing data, so its last\n+// ToCs still expire. The recent ToCs find a new tenant before its first\n+// compaction, so its task starts before its oldest ToC expires. The previous\n+// window covers the time after a window boundary, when the current window\n+// has no ToCs yet.\n+func (s *retentionScheduler) discover(ctx context.Context) (map[string]struct{}, error) {\n+\ttenants, err := deletion.ListCompactedTenants(ctx, s.dataBucket, s.logger)\n+\tif err != nil {\n+\t\treturn nil, fmt.Errorf(\"list tenants with compacted objects: %w\", err)\n+\t}\n+\tcurrent := s.clock().UTC().Truncate(metastore.MetastoreWindowSize)\n+\tfor _, window := range []time.Time{current, current.Add(-metastore.MetastoreWindowSize)} {\n+\t\tlisted, err := metastore.ListTableOfContentsTenants(ctx, s.indexBucket, window)\n+\t\tif err != nil {\n+\t\t\treturn nil, fmt.Errorf(\"list ToCs for window %s: %w\", window, err)\n+\t\t}\n+\t\tfor _, tenant := range listed {\n+\t\t\ttenants[tenant] = struct{}{}\n+\t\t}\n+\t}\n+\treturn tenants, nil\n+}\n+\n+// enabled reports whether the retention task runs for tenant. The task needs\n+// compaction, because only compaction keeps the tenant in discover after it\n+// stops writing data. It also needs a positive retention period.\n+func (s *retentionScheduler) enabled(tenant string) bool {\n+\treturn s.gatesOpen(tenant) && s.limits.RetentionPeriod(tenant) > 0\n+}\n+\n+func (s *retentionScheduler) gatesOpen(tenant string) bool {\n+\treturn s.limits.DataObjRetentionEnabled(tenant) && s.limits.CompactionEnabled(tenant)\n+}\n+\n+// runTenant runs the retention task of tenant at its minute of every hour\n+// until ctx is cancelled. It waits for each task to finish, so tasks of one\n+// tenant never overlap. A task that ends after the next run time skips that\n+// run time and starts at the one after it.\n+func (s *retentionScheduler) runTenant(ctx context.Context, tenant string) {\n+\tminute := retentionMinute(tenant)\n+\tfor {\n+\t\tnow := s.clock()\n+\t\ts.sleep(ctx, nextSweepTime(now, minute).Sub(now))\n+\t\tif ctx.Err() != nil {\n+\t\t\treturn\n+\t\t}\n+\t\ts.run(ctx, tenant)\n+\t}\n+}\n+\n+func (s *retentionScheduler) run(ctx context.Context, tenant string) {\n+\tselect {\n+\tcase s.slots <- struct{}{}:\n+\tcase <-ctx.Done():\n+\t\treturn\n+\t}\n+\tdefer func() { <-s.slots }()\n+\n+\t// The supervisor stops the loop only at its next poll, so the limits can\n+\t// already disable the task. A period of 0 or less turns retention off, so\n+\t// the task skips it without a warning.\n+\tperiod := s.limits.RetentionPeriod(tenant)\n+\tif !s.gatesOpen(tenant) || period <= 0 {",
+    "repo_full_name": "grafana/loki",
+    "discussion_comments": [
+      {
+        "comment_id": "4802792622",
+        "repo_full_name": "grafana/loki",
+        "pr_number": 26942,
+        "pr_file": "pkg/engine/compactor/retention.go",
+        "discussion_id": "4802792622",
+        "commented_code": "@@ -0,0 +1,178 @@\n+package compactor\n+\n+import (\n+\t\"context\"\n+\t\"fmt\"\n+\t\"time\"\n+\n+\t\"github.com/go-kit/log\"\n+\t\"github.com/go-kit/log/level\"\n+\t\"github.com/grafana/dskit/backoff\"\n+\t\"github.com/prometheus/client_golang/prometheus\"\n+\t\"github.com/thanos-io/objstore\"\n+\n+\t\"github.com/grafana/loki/v3/pkg/dataobj/deletion\"\n+\t\"github.com/grafana/loki/v3/pkg/dataobj/metastore\"\n+\t\"github.com/grafana/loki/v3/pkg/engine/internal/planner/physical\"\n+)\n+\n+// retentionLeadMinutes is how many minutes before the deletion sweep of a\n+// tenant its retention task runs. So the sweep that follows already finds the\n+// objects of the deleted ToCs unreachable.\n+const retentionLeadMinutes = 5\n+\n+// retentionScheduler dispatches one retention task per enabled tenant every\n+// hour, retentionLeadMinutes before the deletion sweep of the tenant.\n+//\n+// A window expires every 12 hours, so most hourly tasks delete nothing. A\n+// failed task does not run again until the next hour, and that task also\n+// deletes the ToCs that the failed task did not delete.\n+//\n+// retentionScheduler is safe for concurrent use.\n+type retentionScheduler struct {\n+\tlogger log.Logger\n+\t// dataBucket is the root of the data object storage. discover lists the\n+\t// tenants with compacted objects in it.\n+\tdataBucket objstore.BucketReader\n+\t// indexBucket is the index storage. discover lists the tenants with recent\n+\t// ToCs in it.\n+\tindexBucket objstore.BucketReader\n+\tlimits      Limits\n+\tdispatcher  *planDispatcher\n+\t// deleteExpired makes the tasks delete the expired ToCs.\n+\tdeleteExpired bool\n+\t// slots holds one token for each task that runs. Its capacity caps the\n+\t// tasks that run at the same time, across all tenants.\n+\tslots chan struct{}\n+\tclock func() time.Time\n+\tsleep func(ctx context.Context, d time.Duration)\n+}\n+\n+// newRetentionScheduler returns a retentionScheduler that runs plans with run.\n+// It counts task attempts in attempts, with the actor \"retention\".\n+func newRetentionScheduler(\n+\tcfg RetentionConfig,\n+\tlogger log.Logger,\n+\tdataBucket objstore.BucketReader,\n+\tindexBucket objstore.BucketReader,\n+\tlimits Limits,\n+\trun runFunc,\n+\tattempts *prometheus.CounterVec,\n+) *retentionScheduler {\n+\treturn &retentionScheduler{\n+\t\tlogger:      logger,\n+\t\tdataBucket:  dataBucket,\n+\t\tindexBucket: indexBucket,\n+\t\tlimits:      limits,\n+\t\t// The next hourly task is the retry, so the dispatcher does not\n+\t\t// retry.\n+\t\tdispatcher:    newPlanDispatcher(logger, run, 1, 0, backoff.Config{}, attempts),\n+\t\tdeleteExpired: !cfg.DryRun,\n+\t\tslots:         make(chan struct{}, cfg.MaxConcurrentTasks),\n+\t\tclock:         time.Now,\n+\t\tsleep:         sleepUntil,\n+\t}\n+}\n+\n+// supervisor returns a tenantsSupervisor that keeps one retention loop\n+// running for each discovered tenant that enabled accepts. It discovers\n+// tenants every pollInterval.\n+func (s *retentionScheduler) supervisor(pollInterval time.Duration) *tenantsSupervisor {\n+\treturn newTenantsSupervisor(s.logger, pollInterval, s.discover, s.enabled, s.runTenant)\n+}\n+\n+// discover returns the tenants with compacted objects or with a ToC in the\n+// current or the previous window.\n+//\n+// The compacted objects find a tenant that stopped writing data, so its last\n+// ToCs still expire. The recent ToCs find a new tenant before its first\n+// compaction, so its task starts before its oldest ToC expires. The previous\n+// window covers the time after a window boundary, when the current window\n+// has no ToCs yet.\n+func (s *retentionScheduler) discover(ctx context.Context) (map[string]struct{}, error) {\n+\ttenants, err := deletion.ListCompactedTenants(ctx, s.dataBucket, s.logger)\n+\tif err != nil {\n+\t\treturn nil, fmt.Errorf(\"list tenants with compacted objects: %w\", err)\n+\t}\n+\tcurrent := s.clock().UTC().Truncate(metastore.MetastoreWindowSize)\n+\tfor _, window := range []time.Time{current, current.Add(-metastore.MetastoreWindowSize)} {\n+\t\tlisted, err := metastore.ListTableOfContentsTenants(ctx, s.indexBucket, window)\n+\t\tif err != nil {\n+\t\t\treturn nil, fmt.Errorf(\"list ToCs for window %s: %w\", window, err)\n+\t\t}\n+\t\tfor _, tenant := range listed {\n+\t\t\ttenants[tenant] = struct{}{}\n+\t\t}\n+\t}\n+\treturn tenants, nil\n+}\n+\n+// enabled reports whether the retention task runs for tenant. The task needs\n+// compaction, because only compaction keeps the tenant in discover after it\n+// stops writing data. It also needs a positive retention period.\n+func (s *retentionScheduler) enabled(tenant string) bool {\n+\treturn s.gatesOpen(tenant) && s.limits.RetentionPeriod(tenant) > 0\n+}\n+\n+func (s *retentionScheduler) gatesOpen(tenant string) bool {\n+\treturn s.limits.DataObjRetentionEnabled(tenant) && s.limits.CompactionEnabled(tenant)\n+}\n+\n+// runTenant runs the retention task of tenant at its minute of every hour\n+// until ctx is cancelled. It waits for each task to finish, so tasks of one\n+// tenant never overlap. A task that ends after the next run time skips that\n+// run time and starts at the one after it.\n+func (s *retentionScheduler) runTenant(ctx context.Context, tenant string) {\n+\tminute := retentionMinute(tenant)\n+\tfor {\n+\t\tnow := s.clock()\n+\t\ts.sleep(ctx, nextSweepTime(now, minute).Sub(now))\n+\t\tif ctx.Err() != nil {\n+\t\t\treturn\n+\t\t}\n+\t\ts.run(ctx, tenant)\n+\t}\n+}\n+\n+func (s *retentionScheduler) run(ctx context.Context, tenant string) {\n+\tselect {\n+\tcase s.slots <- struct{}{}:\n+\tcase <-ctx.Done():\n+\t\treturn\n+\t}\n+\tdefer func() { <-s.slots }()\n+\n+\t// The supervisor stops the loop only at its next poll, so the limits can\n+\t// already disable the task. A period of 0 or less turns retention off, so\n+\t// the task skips it without a warning.\n+\tperiod := s.limits.RetentionPeriod(tenant)\n+\tif !s.gatesOpen(tenant) || period <= 0 {",
+        "comment_created_at": "2026-12-04T16:43:25+00:00",
+        "comment_author": "pracucci",
+        "comment_body": "[nit]\u00a0Isn't this check what `enabled()` does? If I'm not missing anything, I would rename `enabled()` to `enabledFor()` and merge `gatesOpen()` content into `enabledFor()` function.",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "4745927184",
+    "pr_number": 26614,
+    "pr_file": "pkg/iter/hint_iterator.go",
+    "created_at": "2026-11-30T21:44:15+00:00",
+    "commented_code": "return r.overlaps(from.UnixNano(), through.UnixNano(), true)\n }\n \n+// Covers reports whether, for every stream, a single hint range contains the\n+// half-open bounds [from, through).\n+func (r HintTimeRanges) Covers(from, through time.Time) bool {",
+    "repo_full_name": "grafana/loki",
+    "discussion_comments": [
+      {
+        "comment_id": "4745927184",
+        "repo_full_name": "grafana/loki",
+        "pr_number": 26614,
+        "pr_file": "pkg/iter/hint_iterator.go",
+        "discussion_id": "4745927184",
+        "commented_code": "@@ -161,6 +173,43 @@ func (r HintTimeRanges) OverlapsClosed(from, through time.Time) bool {\n \treturn r.overlaps(from.UnixNano(), through.UnixNano(), true)\n }\n \n+// Covers reports whether, for every stream, a single hint range contains the\n+// half-open bounds [from, through).\n+func (r HintTimeRanges) Covers(from, through time.Time) bool {",
+        "comment_created_at": "2026-11-30T21:44:15+00:00",
+        "comment_author": "Segflow",
+        "comment_body": "If the other one is named CoversClosed, should we name this one CoversOpen maybe? ",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "4762570089",
+        "repo_full_name": "grafana/loki",
+        "pr_number": 26614,
+        "pr_file": "pkg/iter/hint_iterator.go",
+        "discussion_id": "4745927184",
+        "commented_code": "@@ -161,6 +173,43 @@ func (r HintTimeRanges) OverlapsClosed(from, through time.Time) bool {\n \treturn r.overlaps(from.UnixNano(), through.UnixNano(), true)\n }\n \n+// Covers reports whether, for every stream, a single hint range contains the\n+// half-open bounds [from, through).\n+func (r HintTimeRanges) Covers(from, through time.Time) bool {",
+        "comment_created_at": "2026-12-01T23:34:36+00:00",
+        "comment_author": "hundredwatt",
+        "comment_body": "https://github.com/grafana/loki/blob/9803b43b0b0a78ef39fd3dcec95b03b3c5f3147c/pkg/iter/hint_iterator.go#L158-L174\n\nThis mirrors the `Overlaps / OverlapsClosed` function. Default is half-open (`Overlaps / Covers`); `Closed` suffix used when we want the fully closed range.",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "4754949414",
+    "pr_number": 26851,
+    "pr_file": "pkg/dataobj/builder/flush.go",
+    "created_at": "2026-12-01T13:38:11+00:00",
+    "commented_code": "f.flushes.WithLabelValues(flushReasonBuilderFull).Add(0)\n \tf.flushes.WithLabelValues(flushReasonIdle).Add(0)\n \tf.flushes.WithLabelValues(flushReasonMaxAge).Add(0)\n+\n+\tobjectSize := promauto.With(r).NewHistogramVec(prometheus.HistogramOpts{\n+\t\tName:                            \"loki_dataobj_builder_object_size_bytes\",",
+    "repo_full_name": "grafana/loki",
+    "discussion_comments": [
+      {
+        "comment_id": "4754949414",
+        "repo_full_name": "grafana/loki",
+        "pr_number": 26851,
+        "pr_file": "pkg/dataobj/builder/flush.go",
+        "discussion_id": "4754949414",
+        "commented_code": "@@ -67,15 +73,29 @@ func newFlusher(uploader uploader, logger log.Logger, r prometheus.Registerer) *\n \tf.flushes.WithLabelValues(flushReasonBuilderFull).Add(0)\n \tf.flushes.WithLabelValues(flushReasonIdle).Add(0)\n \tf.flushes.WithLabelValues(flushReasonMaxAge).Add(0)\n+\n+\tobjectSize := promauto.With(r).NewHistogramVec(prometheus.HistogramOpts{\n+\t\tName:                            \"loki_dataobj_builder_object_size_bytes\",",
+        "comment_created_at": "2026-12-01T13:38:11+00:00",
+        "comment_author": "pracucci",
+        "comment_body": "[nit]\u00a0In other dataobj metrics, we're used to explicitly state whether it's bytes the before or after compression. I suggest to do the same here, following the same naming convention:\n\n```suggestion\n\t\tName:                            \"loki_dataobj_builder_object_size_compressed_bytes\",\n```",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "4712102598",
+    "pr_number": 26741,
+    "pr_file": "pkg/validation/limits.go",
+    "created_at": "2026-11-26T18:14:00+00:00",
+    "commented_code": "f.BoolVar(&l.DataObjIndexCompactionEnabled, \"dataobj-compaction.index.enable\", false, \"Experimental. Whether dataobj index compaction runs for the tenant.\")\n \tf.BoolVar(&l.DataObjLogCompactionEnabled, \"dataobj-compaction.log.enable\", false, \"Experimental. Whether dataobj log compaction runs for the tenant. Log compaction implies index compaction; enabling log compaction without index compaction is a configuration error.\")\n \tf.BoolVar(&l.DataObjDeletionSweepEnabled, \"dataobj-compaction.deletion-sweep.enable\", false, \"Experimental. Whether the dataobj deletion sweep runs for the tenant. A sweep finds the objects of the tenant that no table of contents (ToC) file can reach. An object that two sweeps, at least 23 hours apart, both find unreachable is a deletion candidate. Sweeps delete the candidates, or only log them if -dataobj.compaction.deletion-sweep.dry-run is true. The sweep also needs -dataobj.compaction.deletion-sweep.enabled.\")\n+\t// The default is the lower bound of size level 5. Merges into level 5 and\n+\t// above rewrite much data for little query benefit.\n+\t_ = l.DataObjLogCompactionMaxRunSize.Set(\"8TB\")\n+\tf.Var(&l.DataObjLogCompactionMaxRunSize, \"dataobj-compaction.log.max-run-size\", \"Experimental. Exclusive upper bound of the uncompressed size of a run that dataobj log compaction writes for the tenant. Log compaction merges runs of a similar size in groups. It merges a group only if the summed size of its runs is below this value, and otherwise keeps the runs as they are. Units are powers of 2, so 1TB is 2^40 bytes. 0 means no maximum.\")",
+    "repo_full_name": "grafana/loki",
+    "discussion_comments": [
+      {
+        "comment_id": "4712102598",
+        "repo_full_name": "grafana/loki",
+        "pr_number": 26741,
+        "pr_file": "pkg/validation/limits.go",
+        "discussion_id": "4712102598",
+        "commented_code": "@@ -566,6 +567,10 @@ func (l *Limits) RegisterFlags(f *flag.FlagSet) {\n \tf.BoolVar(&l.DataObjIndexCompactionEnabled, \"dataobj-compaction.index.enable\", false, \"Experimental. Whether dataobj index compaction runs for the tenant.\")\n \tf.BoolVar(&l.DataObjLogCompactionEnabled, \"dataobj-compaction.log.enable\", false, \"Experimental. Whether dataobj log compaction runs for the tenant. Log compaction implies index compaction; enabling log compaction without index compaction is a configuration error.\")\n \tf.BoolVar(&l.DataObjDeletionSweepEnabled, \"dataobj-compaction.deletion-sweep.enable\", false, \"Experimental. Whether the dataobj deletion sweep runs for the tenant. A sweep finds the objects of the tenant that no table of contents (ToC) file can reach. An object that two sweeps, at least 23 hours apart, both find unreachable is a deletion candidate. Sweeps delete the candidates, or only log them if -dataobj.compaction.deletion-sweep.dry-run is true. The sweep also needs -dataobj.compaction.deletion-sweep.enabled.\")\n+\t// The default is the lower bound of size level 5. Merges into level 5 and\n+\t// above rewrite much data for little query benefit.\n+\t_ = l.DataObjLogCompactionMaxRunSize.Set(\"8TB\")\n+\tf.Var(&l.DataObjLogCompactionMaxRunSize, \"dataobj-compaction.log.max-run-size\", \"Experimental. Exclusive upper bound of the uncompressed size of a run that dataobj log compaction writes for the tenant. Log compaction merges runs of a similar size in groups. It merges a group only if the summed size of its runs is below this value, and otherwise keeps the runs as they are. Units are powers of 2, so 1TB is 2^40 bytes. 0 means no maximum.\")",
+        "comment_created_at": "2026-11-26T18:14:00+00:00",
+        "comment_author": "pracucci",
+        "comment_body": "I would add the suffix `bytes` both to the config option and also to the function and variables in this PR. For example `maxRunSize` to `maxRunSizeBytes` or just `maxRunBytes`. I think it will be more clear to follow because size could also mean the number of data objects in the run, but here what we're actually capping is the size in bytes. ",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "4712129217",
+        "repo_full_name": "grafana/loki",
+        "pr_number": 26741,
+        "pr_file": "pkg/validation/limits.go",
+        "discussion_id": "4712102598",
+        "commented_code": "@@ -566,6 +567,10 @@ func (l *Limits) RegisterFlags(f *flag.FlagSet) {\n \tf.BoolVar(&l.DataObjIndexCompactionEnabled, \"dataobj-compaction.index.enable\", false, \"Experimental. Whether dataobj index compaction runs for the tenant.\")\n \tf.BoolVar(&l.DataObjLogCompactionEnabled, \"dataobj-compaction.log.enable\", false, \"Experimental. Whether dataobj log compaction runs for the tenant. Log compaction implies index compaction; enabling log compaction without index compaction is a configuration error.\")\n \tf.BoolVar(&l.DataObjDeletionSweepEnabled, \"dataobj-compaction.deletion-sweep.enable\", false, \"Experimental. Whether the dataobj deletion sweep runs for the tenant. A sweep finds the objects of the tenant that no table of contents (ToC) file can reach. An object that two sweeps, at least 23 hours apart, both find unreachable is a deletion candidate. Sweeps delete the candidates, or only log them if -dataobj.compaction.deletion-sweep.dry-run is true. The sweep also needs -dataobj.compaction.deletion-sweep.enabled.\")\n+\t// The default is the lower bound of size level 5. Merges into level 5 and\n+\t// above rewrite much data for little query benefit.\n+\t_ = l.DataObjLogCompactionMaxRunSize.Set(\"8TB\")\n+\tf.Var(&l.DataObjLogCompactionMaxRunSize, \"dataobj-compaction.log.max-run-size\", \"Experimental. Exclusive upper bound of the uncompressed size of a run that dataobj log compaction writes for the tenant. Log compaction merges runs of a similar size in groups. It merges a group only if the summed size of its runs is below this value, and otherwise keeps the runs as they are. Units are powers of 2, so 1TB is 2^40 bytes. 0 means no maximum.\")",
+        "comment_created_at": "2026-11-26T18:17:09+00:00",
+        "comment_author": "pracucci",
+        "comment_body": "Thinking more about this, you know how fixated I am on specifying whether it's compressed or uncompressed. I would also put the uncompressed word in the config option. ",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "4718070343",
+        "repo_full_name": "grafana/loki",
+        "pr_number": 26741,
+        "pr_file": "pkg/validation/limits.go",
+        "discussion_id": "4712102598",
+        "commented_code": "@@ -566,6 +567,10 @@ func (l *Limits) RegisterFlags(f *flag.FlagSet) {\n \tf.BoolVar(&l.DataObjIndexCompactionEnabled, \"dataobj-compaction.index.enable\", false, \"Experimental. Whether dataobj index compaction runs for the tenant.\")\n \tf.BoolVar(&l.DataObjLogCompactionEnabled, \"dataobj-compaction.log.enable\", false, \"Experimental. Whether dataobj log compaction runs for the tenant. Log compaction implies index compaction; enabling log compaction without index compaction is a configuration error.\")\n \tf.BoolVar(&l.DataObjDeletionSweepEnabled, \"dataobj-compaction.deletion-sweep.enable\", false, \"Experimental. Whether the dataobj deletion sweep runs for the tenant. A sweep finds the objects of the tenant that no table of contents (ToC) file can reach. An object that two sweeps, at least 23 hours apart, both find unreachable is a deletion candidate. Sweeps delete the candidates, or only log them if -dataobj.compaction.deletion-sweep.dry-run is true. The sweep also needs -dataobj.compaction.deletion-sweep.enabled.\")\n+\t// The default is the lower bound of size level 5. Merges into level 5 and\n+\t// above rewrite much data for little query benefit.\n+\t_ = l.DataObjLogCompactionMaxRunSize.Set(\"8TB\")\n+\tf.Var(&l.DataObjLogCompactionMaxRunSize, \"dataobj-compaction.log.max-run-size\", \"Experimental. Exclusive upper bound of the uncompressed size of a run that dataobj log compaction writes for the tenant. Log compaction merges runs of a similar size in groups. It merges a group only if the summed size of its runs is below this value, and otherwise keeps the runs as they are. Units are powers of 2, so 1TB is 2^40 bytes. 0 means no maximum.\")",
+        "comment_created_at": "2026-11-27T10:09:51+00:00",
+        "comment_author": "benclive",
+        "comment_body": "Addressed in https://github.com/grafana/loki/pull/26741/commits/c8bfcf7d0ceef82b1debb96c4a6d97e8569e36cd",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "4693234422",
+    "pr_number": 26679,
+    "pr_file": "pkg/engine/compactor/pair_compactor.go",
+    "created_at": "2026-11-25T10:01:39+00:00",
+    "commented_code": "+package compactor\n+\n+import (\n+\t\"context\"\n+\t\"maps\"\n+\t\"slices\"\n+\t\"strconv\"\n+\t\"strings\"\n+\t\"sync\"\n+\t\"time\"\n+\n+\t\"github.com/go-kit/log\"\n+\t\"github.com/go-kit/log/level\"\n+\t\"github.com/thanos-io/objstore\"\n+)\n+\n+// Values of the outcome label of pairJobsTotal.\n+const (\n+\tpairJobOutcomeCommitted = \"committed\"\n+\tpairJobOutcomeNoop      = \"noop\"\n+\tpairJobOutcomeStale     = \"stale\"\n+\tpairJobOutcomeFailed    = \"failed\"\n+)\n+\n+// pairCompactor runs the coupled compaction of one tenant.\n+//\n+// Every rescanInterval, it scans the windows of the tenant and plans jobs\n+// for the index runs that no planned job leases. Each job runs in its own\n+// goroutine. The task slots of the tenant admit the tasks of every job by\n+// priority, so the slots stay busy while any job has a task to run.\n+//\n+// A planned job keeps its place until it runs. Later scans plan every index\n+// run that no planned job leases. These are fresh ingest, the outputs of\n+// committed jobs, and index runs that earlier scans left unmerged. Only this\n+// tenant's compactor removes index runs from the ToC, so a planned job\n+// normally stays valid. The job still checks the ToC before its first task,\n+// and the swap fails if a source is gone.\n+type pairCompactor struct {\n+\ttenant     string\n+\tlogger     log.Logger\n+\tplanner    *pairPlanner\n+\tbucket     objstore.Bucket\n+\tpublisher  *tocPublisher\n+\tdispatcher *planDispatcher\n+\tlimits     Limits\n+\tmetrics    *coordinatorMetrics\n+\n+\t// windows returns the ToC windows to scan, newest first.\n+\twindows func() []time.Time\n+\tclock   func() time.Time\n+\t// sleep blocks for the given duration or until ctx is done.\n+\tsleep          func(ctx context.Context, d time.Duration)\n+\trescanInterval time.Duration\n+\n+\t// maxIndexTaskSize is the maximum uncompressed postings size of one\n+\t// IndexMerge task. 0 disables the split.\n+\tmaxIndexTaskSize uint64\n+\n+\tslots  *taskSlots\n+\tleases *runLeases\n+\tjobs   sync.WaitGroup\n+\n+\t// plannedJobs counts the jobs that start received. It sets the plan\n+\t// order of each job. Only the scan goroutine uses it.\n+\tplannedJobs uint64\n+}\n+\n+// newPairPlanner returns the planner of the coupled planner, with the\n+// settings of c.\n+func (c *coordinator) newPairPlanner() *pairPlanner {\n+\treturn &pairPlanner{\n+\t\tlogger:            c.logger,\n+\t\tbucket:            c.bucket,\n+\t\tmetrics:           c.metrics,\n+\t\tstrategy:          c.logMergePlanningStrategy,\n+\t\tminCompactionSize: uint64(c.cfg.LogMinCompactionSize),\n+\t\tmaxLogTaskSize:    uint64(c.cfg.LogMaxTaskSize),\n+\t\tmaxKeySize:        uint64(c.cfg.LogMaxKeySize),\n+\t}\n+}\n+\n+// newPairCompactor returns the coupled compactor of tenant, with the settings\n+// and dependencies of c.\n+func (c *coordinator) newPairCompactor(tenant string) *pairCompactor {\n+\treturn &pairCompactor{\n+\t\ttenant:           tenant,\n+\t\tlogger:           log.With(c.logger, \"tenant\", tenant, \"planner\", \"pairs\"),\n+\t\tplanner:          c.newPairPlanner(),\n+\t\tbucket:           c.bucket,\n+\t\tpublisher:        c.publisher,\n+\t\tdispatcher:       c.pairDispatcher,\n+\t\tlimits:           c.limits,\n+\t\tmetrics:          c.metrics,\n+\t\twindows:          c.windows,\n+\t\tclock:            c.clock,\n+\t\tsleep:            c.sleep,\n+\t\trescanInterval:   c.cfg.RescanInterval,\n+\t\tmaxIndexTaskSize: uint64(c.cfg.MaxTaskSize),\n+\t\tslots:            newTaskSlots(c.cfg.MaxRunningCompactionTasks),\n+\t\tleases:           newRunLeases(),\n+\t}\n+}\n+\n+// run scans the tenant every rescanInterval until ctx is cancelled, or\n+// until every compaction phase of the tenant is disabled. It scans only while\n+// log compaction is enabled, because every merge rewrites log data. A tenant\n+// with only index compaction enabled gets no compaction.\n+//\n+// Jobs that did not start stop when ctx is cancelled, when log compaction is\n+// disabled, and when run returns. A job that started runs its tasks to\n+// completion and swaps the ToC. run returns after every job ends.\n+func (p *pairCompactor) run(ctx context.Context) {\n+\tjobs := newJobsContext(ctx)\n+\tdefer func() {\n+\t\tjobs.stop()\n+\t\tp.jobs.Wait()\n+\t}()\n+\n+\tvar warnedIndexOnly bool\n+\tfor ctx.Err() == nil {\n+\t\trunIndex, runLog := p.limits.CompactionPhases(p.tenant)\n+\t\tif !runIndex && !runLog {\n+\t\t\treturn\n+\t\t}\n+\t\tif runLog {\n+\t\t\twarnedIndexOnly = false\n+\t\t\tp.scan(jobs.ctx)\n+\t\t} else {\n+\t\t\tjobs.restart()\n+\t\t\tif !warnedIndexOnly {\n+\t\t\t\tlevel.Warn(p.logger).Log(\"msg\", \"pair-compaction: tenant has index compaction enabled but log compaction disabled, so plan-version 2 does not compact it\")\n+\t\t\t\twarnedIndexOnly = true\n+\t\t\t}\n+\t\t}\n+\t\tp.sleep(ctx, p.rescanInterval)\n+\t}\n+}\n+\n+// jobsContext is the context of the jobs that the compactor planned. Its\n+// cancellation stops the jobs that did not start.\n+type jobsContext struct {\n+\tparent context.Context\n+\tctx    context.Context\n+\tcancel context.CancelFunc\n+}\n+\n+func newJobsContext(parent context.Context) *jobsContext {\n+\tctx, cancel := context.WithCancel(parent)\n+\treturn &jobsContext{parent: parent, ctx: ctx, cancel: cancel}\n+}\n+\n+// stop cancels the context.\n+func (j *jobsContext) stop() { j.cancel() }\n+\n+// restart cancels the context and replaces it with a new one for the jobs\n+// that later scans plan.\n+func (j *jobsContext) restart() {\n+\tj.cancel()\n+\tj.ctx, j.cancel = context.WithCancel(j.parent)\n+}\n+\n+// scan plans every window of the tenant, newest first, and starts the jobs it\n+// plans. It returns the number of jobs it started. A window that fails to plan\n+// does not stop the other windows.\n+//\n+// scan sets the last plan timestamp of the tenant only if it planned every\n+// index run of every window.\n+func (p *pairCompactor) scan(ctx context.Context) int {",
+    "repo_full_name": "grafana/loki",
+    "discussion_comments": [
+      {
+        "comment_id": "4693234422",
+        "repo_full_name": "grafana/loki",
+        "pr_number": 26679,
+        "pr_file": "pkg/engine/compactor/pair_compactor.go",
+        "discussion_id": "4693234422",
+        "commented_code": "@@ -0,0 +1,373 @@\n+package compactor\n+\n+import (\n+\t\"context\"\n+\t\"maps\"\n+\t\"slices\"\n+\t\"strconv\"\n+\t\"strings\"\n+\t\"sync\"\n+\t\"time\"\n+\n+\t\"github.com/go-kit/log\"\n+\t\"github.com/go-kit/log/level\"\n+\t\"github.com/thanos-io/objstore\"\n+)\n+\n+// Values of the outcome label of pairJobsTotal.\n+const (\n+\tpairJobOutcomeCommitted = \"committed\"\n+\tpairJobOutcomeNoop      = \"noop\"\n+\tpairJobOutcomeStale     = \"stale\"\n+\tpairJobOutcomeFailed    = \"failed\"\n+)\n+\n+// pairCompactor runs the coupled compaction of one tenant.\n+//\n+// Every rescanInterval, it scans the windows of the tenant and plans jobs\n+// for the index runs that no planned job leases. Each job runs in its own\n+// goroutine. The task slots of the tenant admit the tasks of every job by\n+// priority, so the slots stay busy while any job has a task to run.\n+//\n+// A planned job keeps its place until it runs. Later scans plan every index\n+// run that no planned job leases. These are fresh ingest, the outputs of\n+// committed jobs, and index runs that earlier scans left unmerged. Only this\n+// tenant's compactor removes index runs from the ToC, so a planned job\n+// normally stays valid. The job still checks the ToC before its first task,\n+// and the swap fails if a source is gone.\n+type pairCompactor struct {\n+\ttenant     string\n+\tlogger     log.Logger\n+\tplanner    *pairPlanner\n+\tbucket     objstore.Bucket\n+\tpublisher  *tocPublisher\n+\tdispatcher *planDispatcher\n+\tlimits     Limits\n+\tmetrics    *coordinatorMetrics\n+\n+\t// windows returns the ToC windows to scan, newest first.\n+\twindows func() []time.Time\n+\tclock   func() time.Time\n+\t// sleep blocks for the given duration or until ctx is done.\n+\tsleep          func(ctx context.Context, d time.Duration)\n+\trescanInterval time.Duration\n+\n+\t// maxIndexTaskSize is the maximum uncompressed postings size of one\n+\t// IndexMerge task. 0 disables the split.\n+\tmaxIndexTaskSize uint64\n+\n+\tslots  *taskSlots\n+\tleases *runLeases\n+\tjobs   sync.WaitGroup\n+\n+\t// plannedJobs counts the jobs that start received. It sets the plan\n+\t// order of each job. Only the scan goroutine uses it.\n+\tplannedJobs uint64\n+}\n+\n+// newPairPlanner returns the planner of the coupled planner, with the\n+// settings of c.\n+func (c *coordinator) newPairPlanner() *pairPlanner {\n+\treturn &pairPlanner{\n+\t\tlogger:            c.logger,\n+\t\tbucket:            c.bucket,\n+\t\tmetrics:           c.metrics,\n+\t\tstrategy:          c.logMergePlanningStrategy,\n+\t\tminCompactionSize: uint64(c.cfg.LogMinCompactionSize),\n+\t\tmaxLogTaskSize:    uint64(c.cfg.LogMaxTaskSize),\n+\t\tmaxKeySize:        uint64(c.cfg.LogMaxKeySize),\n+\t}\n+}\n+\n+// newPairCompactor returns the coupled compactor of tenant, with the settings\n+// and dependencies of c.\n+func (c *coordinator) newPairCompactor(tenant string) *pairCompactor {\n+\treturn &pairCompactor{\n+\t\ttenant:           tenant,\n+\t\tlogger:           log.With(c.logger, \"tenant\", tenant, \"planner\", \"pairs\"),\n+\t\tplanner:          c.newPairPlanner(),\n+\t\tbucket:           c.bucket,\n+\t\tpublisher:        c.publisher,\n+\t\tdispatcher:       c.pairDispatcher,\n+\t\tlimits:           c.limits,\n+\t\tmetrics:          c.metrics,\n+\t\twindows:          c.windows,\n+\t\tclock:            c.clock,\n+\t\tsleep:            c.sleep,\n+\t\trescanInterval:   c.cfg.RescanInterval,\n+\t\tmaxIndexTaskSize: uint64(c.cfg.MaxTaskSize),\n+\t\tslots:            newTaskSlots(c.cfg.MaxRunningCompactionTasks),\n+\t\tleases:           newRunLeases(),\n+\t}\n+}\n+\n+// run scans the tenant every rescanInterval until ctx is cancelled, or\n+// until every compaction phase of the tenant is disabled. It scans only while\n+// log compaction is enabled, because every merge rewrites log data. A tenant\n+// with only index compaction enabled gets no compaction.\n+//\n+// Jobs that did not start stop when ctx is cancelled, when log compaction is\n+// disabled, and when run returns. A job that started runs its tasks to\n+// completion and swaps the ToC. run returns after every job ends.\n+func (p *pairCompactor) run(ctx context.Context) {\n+\tjobs := newJobsContext(ctx)\n+\tdefer func() {\n+\t\tjobs.stop()\n+\t\tp.jobs.Wait()\n+\t}()\n+\n+\tvar warnedIndexOnly bool\n+\tfor ctx.Err() == nil {\n+\t\trunIndex, runLog := p.limits.CompactionPhases(p.tenant)\n+\t\tif !runIndex && !runLog {\n+\t\t\treturn\n+\t\t}\n+\t\tif runLog {\n+\t\t\twarnedIndexOnly = false\n+\t\t\tp.scan(jobs.ctx)\n+\t\t} else {\n+\t\t\tjobs.restart()\n+\t\t\tif !warnedIndexOnly {\n+\t\t\t\tlevel.Warn(p.logger).Log(\"msg\", \"pair-compaction: tenant has index compaction enabled but log compaction disabled, so plan-version 2 does not compact it\")\n+\t\t\t\twarnedIndexOnly = true\n+\t\t\t}\n+\t\t}\n+\t\tp.sleep(ctx, p.rescanInterval)\n+\t}\n+}\n+\n+// jobsContext is the context of the jobs that the compactor planned. Its\n+// cancellation stops the jobs that did not start.\n+type jobsContext struct {\n+\tparent context.Context\n+\tctx    context.Context\n+\tcancel context.CancelFunc\n+}\n+\n+func newJobsContext(parent context.Context) *jobsContext {\n+\tctx, cancel := context.WithCancel(parent)\n+\treturn &jobsContext{parent: parent, ctx: ctx, cancel: cancel}\n+}\n+\n+// stop cancels the context.\n+func (j *jobsContext) stop() { j.cancel() }\n+\n+// restart cancels the context and replaces it with a new one for the jobs\n+// that later scans plan.\n+func (j *jobsContext) restart() {\n+\tj.cancel()\n+\tj.ctx, j.cancel = context.WithCancel(j.parent)\n+}\n+\n+// scan plans every window of the tenant, newest first, and starts the jobs it\n+// plans. It returns the number of jobs it started. A window that fails to plan\n+// does not stop the other windows.\n+//\n+// scan sets the last plan timestamp of the tenant only if it planned every\n+// index run of every window.\n+func (p *pairCompactor) scan(ctx context.Context) int {",
+        "comment_created_at": "2026-11-25T10:01:39+00:00",
+        "comment_author": "ivkalita",
+        "comment_body": "(nit) when I first read `scan` I thought it's a read-only operation but in reality it spawns compaction jobs. Wdyt about a less read-only name like `compact` or `run` (in this case an existing `run` could become `loop`)?",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "4693986168",
+        "repo_full_name": "grafana/loki",
+        "pr_number": 26679,
+        "pr_file": "pkg/engine/compactor/pair_compactor.go",
+        "discussion_id": "4693234422",
+        "commented_code": "@@ -0,0 +1,373 @@\n+package compactor\n+\n+import (\n+\t\"context\"\n+\t\"maps\"\n+\t\"slices\"\n+\t\"strconv\"\n+\t\"strings\"\n+\t\"sync\"\n+\t\"time\"\n+\n+\t\"github.com/go-kit/log\"\n+\t\"github.com/go-kit/log/level\"\n+\t\"github.com/thanos-io/objstore\"\n+)\n+\n+// Values of the outcome label of pairJobsTotal.\n+const (\n+\tpairJobOutcomeCommitted = \"committed\"\n+\tpairJobOutcomeNoop      = \"noop\"\n+\tpairJobOutcomeStale     = \"stale\"\n+\tpairJobOutcomeFailed    = \"failed\"\n+)\n+\n+// pairCompactor runs the coupled compaction of one tenant.\n+//\n+// Every rescanInterval, it scans the windows of the tenant and plans jobs\n+// for the index runs that no planned job leases. Each job runs in its own\n+// goroutine. The task slots of the tenant admit the tasks of every job by\n+// priority, so the slots stay busy while any job has a task to run.\n+//\n+// A planned job keeps its place until it runs. Later scans plan every index\n+// run that no planned job leases. These are fresh ingest, the outputs of\n+// committed jobs, and index runs that earlier scans left unmerged. Only this\n+// tenant's compactor removes index runs from the ToC, so a planned job\n+// normally stays valid. The job still checks the ToC before its first task,\n+// and the swap fails if a source is gone.\n+type pairCompactor struct {\n+\ttenant     string\n+\tlogger     log.Logger\n+\tplanner    *pairPlanner\n+\tbucket     objstore.Bucket\n+\tpublisher  *tocPublisher\n+\tdispatcher *planDispatcher\n+\tlimits     Limits\n+\tmetrics    *coordinatorMetrics\n+\n+\t// windows returns the ToC windows to scan, newest first.\n+\twindows func() []time.Time\n+\tclock   func() time.Time\n+\t// sleep blocks for the given duration or until ctx is done.\n+\tsleep          func(ctx context.Context, d time.Duration)\n+\trescanInterval time.Duration\n+\n+\t// maxIndexTaskSize is the maximum uncompressed postings size of one\n+\t// IndexMerge task. 0 disables the split.\n+\tmaxIndexTaskSize uint64\n+\n+\tslots  *taskSlots\n+\tleases *runLeases\n+\tjobs   sync.WaitGroup\n+\n+\t// plannedJobs counts the jobs that start received. It sets the plan\n+\t// order of each job. Only the scan goroutine uses it.\n+\tplannedJobs uint64\n+}\n+\n+// newPairPlanner returns the planner of the coupled planner, with the\n+// settings of c.\n+func (c *coordinator) newPairPlanner() *pairPlanner {\n+\treturn &pairPlanner{\n+\t\tlogger:            c.logger,\n+\t\tbucket:            c.bucket,\n+\t\tmetrics:           c.metrics,\n+\t\tstrategy:          c.logMergePlanningStrategy,\n+\t\tminCompactionSize: uint64(c.cfg.LogMinCompactionSize),\n+\t\tmaxLogTaskSize:    uint64(c.cfg.LogMaxTaskSize),\n+\t\tmaxKeySize:        uint64(c.cfg.LogMaxKeySize),\n+\t}\n+}\n+\n+// newPairCompactor returns the coupled compactor of tenant, with the settings\n+// and dependencies of c.\n+func (c *coordinator) newPairCompactor(tenant string) *pairCompactor {\n+\treturn &pairCompactor{\n+\t\ttenant:           tenant,\n+\t\tlogger:           log.With(c.logger, \"tenant\", tenant, \"planner\", \"pairs\"),\n+\t\tplanner:          c.newPairPlanner(),\n+\t\tbucket:           c.bucket,\n+\t\tpublisher:        c.publisher,\n+\t\tdispatcher:       c.pairDispatcher,\n+\t\tlimits:           c.limits,\n+\t\tmetrics:          c.metrics,\n+\t\twindows:          c.windows,\n+\t\tclock:            c.clock,\n+\t\tsleep:            c.sleep,\n+\t\trescanInterval:   c.cfg.RescanInterval,\n+\t\tmaxIndexTaskSize: uint64(c.cfg.MaxTaskSize),\n+\t\tslots:            newTaskSlots(c.cfg.MaxRunningCompactionTasks),\n+\t\tleases:           newRunLeases(),\n+\t}\n+}\n+\n+// run scans the tenant every rescanInterval until ctx is cancelled, or\n+// until every compaction phase of the tenant is disabled. It scans only while\n+// log compaction is enabled, because every merge rewrites log data. A tenant\n+// with only index compaction enabled gets no compaction.\n+//\n+// Jobs that did not start stop when ctx is cancelled, when log compaction is\n+// disabled, and when run returns. A job that started runs its tasks to\n+// completion and swaps the ToC. run returns after every job ends.\n+func (p *pairCompactor) run(ctx context.Context) {\n+\tjobs := newJobsContext(ctx)\n+\tdefer func() {\n+\t\tjobs.stop()\n+\t\tp.jobs.Wait()\n+\t}()\n+\n+\tvar warnedIndexOnly bool\n+\tfor ctx.Err() == nil {\n+\t\trunIndex, runLog := p.limits.CompactionPhases(p.tenant)\n+\t\tif !runIndex && !runLog {\n+\t\t\treturn\n+\t\t}\n+\t\tif runLog {\n+\t\t\twarnedIndexOnly = false\n+\t\t\tp.scan(jobs.ctx)\n+\t\t} else {\n+\t\t\tjobs.restart()\n+\t\t\tif !warnedIndexOnly {\n+\t\t\t\tlevel.Warn(p.logger).Log(\"msg\", \"pair-compaction: tenant has index compaction enabled but log compaction disabled, so plan-version 2 does not compact it\")\n+\t\t\t\twarnedIndexOnly = true\n+\t\t\t}\n+\t\t}\n+\t\tp.sleep(ctx, p.rescanInterval)\n+\t}\n+}\n+\n+// jobsContext is the context of the jobs that the compactor planned. Its\n+// cancellation stops the jobs that did not start.\n+type jobsContext struct {\n+\tparent context.Context\n+\tctx    context.Context\n+\tcancel context.CancelFunc\n+}\n+\n+func newJobsContext(parent context.Context) *jobsContext {\n+\tctx, cancel := context.WithCancel(parent)\n+\treturn &jobsContext{parent: parent, ctx: ctx, cancel: cancel}\n+}\n+\n+// stop cancels the context.\n+func (j *jobsContext) stop() { j.cancel() }\n+\n+// restart cancels the context and replaces it with a new one for the jobs\n+// that later scans plan.\n+func (j *jobsContext) restart() {\n+\tj.cancel()\n+\tj.ctx, j.cancel = context.WithCancel(j.parent)\n+}\n+\n+// scan plans every window of the tenant, newest first, and starts the jobs it\n+// plans. It returns the number of jobs it started. A window that fails to plan\n+// does not stop the other windows.\n+//\n+// scan sets the last plan timestamp of the tenant only if it planned every\n+// index run of every window.\n+func (p *pairCompactor) scan(ctx context.Context) int {",
+        "comment_created_at": "2026-11-25T11:07:37+00:00",
+        "comment_author": "benclive",
+        "comment_body": "Addressed in https://github.com/grafana/loki/pull/26679/commits/4406fefd28f81ff04520886046eb4fbdbb42060b",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "4668974362",
+    "pr_number": 26675,
+    "pr_file": "pkg/dataobj/logsobj/builder.go",
+    "created_at": "2026-11-23T16:51:35+00:00",
+    "commented_code": "}\n \n \treturn &Builder{\n+\t\ttenant:     tenant,\n \t\tcfg:        cfg,\n \t\tmetrics:    metrics,\n \t\tlogger:     logger,\n \t\tscratch:    scratchStore,\n \t\toverrides:  overrides,\n \t\tlabelCache: labelCache,\n \t\tbuilder:    dataobj.NewBuilder(scratchStore, append([]dataobj.BuilderOption{dataobj.WithPrioritySections(streams.SectionType())}, opts...)...),\n-\t\tstreams:    make(map[string]*streams.Builder),\n-\t\tlogs:       make(map[string]*logs.Builder),\n-\t\tlayouts:    make(map[string]streams.Layout),\n \n \t\tsortLogsMetrics:    logs.NewMetrics(),\n \t\tsortStreamsMetrics: streams.NewMetrics(),\n \t}, nil\n }\n \n-// layoutFor returns the layout of tenant in the current object.\n+// start creates the layout and the section builders of the current object. It\n+// does nothing if the object already started.\n //\n-// layoutFor reads the overrides only once per tenant per object. Every\n-// section and stream of an object must use the same layout, and the\n-// overrides can change while the object is open.\n-func (b *Builder) layoutFor(tenant string) streams.Layout {\n-\tif layout, ok := b.layouts[tenant]; ok {\n-\t\treturn layout\n-\t}\n-\tschemaLabels := b.overrides.SortSchemaLabels(tenant)\n-\tshardLayout := b.overrides.DataObjShardLayout(tenant)\n-\tlayout := streams.NewLayout(shardLayout, schemaLabels)\n-\tb.layouts[tenant] = layout\n-\treturn layout\n-}\n-\n-// buildersFor initializes the builders for the tenant.\n-func (b *Builder) buildersFor(tenant string, layout streams.Layout) (*streams.Builder, *logs.Builder) {\n-\tif _, ok := b.streams[tenant]; !ok {\n-\t\tsb := streams.NewBuilder(b.metrics.streams, int(b.cfg.TargetPageSize), b.cfg.MaxPageRows, layout.ShardLayout())\n-\t\tsb.SetTenant(tenant)\n-\t\tb.streams[tenant] = sb\n-\t}\n-\tif _, ok := b.logs[tenant]; !ok {\n-\t\t// TODO(ashwanth): SortSchemaASC does not support AppendUnordered.\n-\t\t// It cannot merge stripes with schema ordering. Force AppendOrdered\n-\t\t// until stripe merging can use schema keys.\n-\t\tlb := logs.NewBuilder(b.metrics.logs, logs.BuilderOptions{\n-\t\t\tPageSizeHint:              int(b.cfg.TargetPageSize),\n-\t\t\tPageMaxRowCount:           b.cfg.MaxPageRows,\n-\t\t\tBufferSize:                int(b.cfg.BufferSize),\n-\t\t\tStripeMergeLimit:          b.cfg.SectionStripeMergeLimit,\n-\t\t\tAppendStrategy:            logs.AppendOrdered,\n-\t\t\tEstimatedCompressionRatio: b.cfg.EstimatedCompressionRatio,\n-\t\t\tSortOrder:                 logs.SortSchemaASC,\n-\t\t\tDropDuplicates:            b.cfg.DropDuplicates,\n-\t\t})\n-\t\tlb.SetTenant(tenant)\n-\t\tb.logs[tenant] = lb\n-\t}\n-\n-\treturn b.streams[tenant], b.logs[tenant]\n+// start reads the overrides only once per object. Every section and stream of\n+// an object must use the same layout, and the overrides can change while the\n+// object is open.\n+func (b *Builder) start() {",
+    "repo_full_name": "grafana/loki",
+    "discussion_comments": [
+      {
+        "comment_id": "4668974362",
+        "repo_full_name": "grafana/loki",
+        "pr_number": 26675,
+        "pr_file": "pkg/dataobj/logsobj/builder.go",
+        "discussion_id": "4668974362",
+        "commented_code": "@@ -231,64 +243,50 @@ func NewBuilder(cfg BuilderBaseConfig, scratchStore scratch.Store, metrics *Buil\n \t}\n \n \treturn &Builder{\n+\t\ttenant:     tenant,\n \t\tcfg:        cfg,\n \t\tmetrics:    metrics,\n \t\tlogger:     logger,\n \t\tscratch:    scratchStore,\n \t\toverrides:  overrides,\n \t\tlabelCache: labelCache,\n \t\tbuilder:    dataobj.NewBuilder(scratchStore, append([]dataobj.BuilderOption{dataobj.WithPrioritySections(streams.SectionType())}, opts...)...),\n-\t\tstreams:    make(map[string]*streams.Builder),\n-\t\tlogs:       make(map[string]*logs.Builder),\n-\t\tlayouts:    make(map[string]streams.Layout),\n \n \t\tsortLogsMetrics:    logs.NewMetrics(),\n \t\tsortStreamsMetrics: streams.NewMetrics(),\n \t}, nil\n }\n \n-// layoutFor returns the layout of tenant in the current object.\n+// start creates the layout and the section builders of the current object. It\n+// does nothing if the object already started.\n //\n-// layoutFor reads the overrides only once per tenant per object. Every\n-// section and stream of an object must use the same layout, and the\n-// overrides can change while the object is open.\n-func (b *Builder) layoutFor(tenant string) streams.Layout {\n-\tif layout, ok := b.layouts[tenant]; ok {\n-\t\treturn layout\n-\t}\n-\tschemaLabels := b.overrides.SortSchemaLabels(tenant)\n-\tshardLayout := b.overrides.DataObjShardLayout(tenant)\n-\tlayout := streams.NewLayout(shardLayout, schemaLabels)\n-\tb.layouts[tenant] = layout\n-\treturn layout\n-}\n-\n-// buildersFor initializes the builders for the tenant.\n-func (b *Builder) buildersFor(tenant string, layout streams.Layout) (*streams.Builder, *logs.Builder) {\n-\tif _, ok := b.streams[tenant]; !ok {\n-\t\tsb := streams.NewBuilder(b.metrics.streams, int(b.cfg.TargetPageSize), b.cfg.MaxPageRows, layout.ShardLayout())\n-\t\tsb.SetTenant(tenant)\n-\t\tb.streams[tenant] = sb\n-\t}\n-\tif _, ok := b.logs[tenant]; !ok {\n-\t\t// TODO(ashwanth): SortSchemaASC does not support AppendUnordered.\n-\t\t// It cannot merge stripes with schema ordering. Force AppendOrdered\n-\t\t// until stripe merging can use schema keys.\n-\t\tlb := logs.NewBuilder(b.metrics.logs, logs.BuilderOptions{\n-\t\t\tPageSizeHint:              int(b.cfg.TargetPageSize),\n-\t\t\tPageMaxRowCount:           b.cfg.MaxPageRows,\n-\t\t\tBufferSize:                int(b.cfg.BufferSize),\n-\t\t\tStripeMergeLimit:          b.cfg.SectionStripeMergeLimit,\n-\t\t\tAppendStrategy:            logs.AppendOrdered,\n-\t\t\tEstimatedCompressionRatio: b.cfg.EstimatedCompressionRatio,\n-\t\t\tSortOrder:                 logs.SortSchemaASC,\n-\t\t\tDropDuplicates:            b.cfg.DropDuplicates,\n-\t\t})\n-\t\tlb.SetTenant(tenant)\n-\t\tb.logs[tenant] = lb\n-\t}\n-\n-\treturn b.streams[tenant], b.logs[tenant]\n+// start reads the overrides only once per object. Every section and stream of\n+// an object must use the same layout, and the overrides can change while the\n+// object is open.\n+func (b *Builder) start() {",
+        "comment_created_at": "2026-11-23T16:51:35+00:00",
+        "comment_author": "pracucci",
+        "comment_body": "[nit]\u00a0\"start\" makes it sounds it's starting a service or goroutine, which is not. Have you considered naming it \"init\"?",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "4536831064",
+    "pr_number": 26392,
+    "pr_file": "pkg/dataobj/metastore/object.go",
+    "created_at": "2026-11-11T10:36:55+00:00",
+    "commented_code": "}\n }\n \n-// readIndexSections reads the sections that one index object lists. It returns them with the number\n-// of rows the index reader resolved, before deduplication.\n-func (m *ObjectMetastore) readIndexSections(ctx context.Context, req SectionsRequest, index IndexEntry) ([]DataobjSectionDescriptorWithIndex, int, error) {\n+// readIndexSections reads the sections that one index run lists. It returns them with the\n+// number of rows the index reader resolved, before deduplication.\n+func (m *ObjectMetastore) readIndexSections(ctx context.Context, req SectionsRequest, index indexRun) ([]DataobjSectionDescriptorWithIndex, int, error) {",
+    "repo_full_name": "grafana/loki",
+    "discussion_comments": [
+      {
+        "comment_id": "4536831064",
+        "repo_full_name": "grafana/loki",
+        "pr_number": 26392,
+        "pr_file": "pkg/dataobj/metastore/object.go",
+        "discussion_id": "4536831064",
+        "commented_code": "@@ -669,14 +696,13 @@ func (m *ObjectMetastore) streamSections(ctx context.Context, span *xcap.Span, r\n \t}\n }\n \n-// readIndexSections reads the sections that one index object lists. It returns them with the number\n-// of rows the index reader resolved, before deduplication.\n-func (m *ObjectMetastore) readIndexSections(ctx context.Context, req SectionsRequest, index IndexEntry) ([]DataobjSectionDescriptorWithIndex, int, error) {\n+// readIndexSections reads the sections that one index run lists. It returns them with the\n+// number of rows the index reader resolved, before deduplication.\n+func (m *ObjectMetastore) readIndexSections(ctx context.Context, req SectionsRequest, index indexRun) ([]DataobjSectionDescriptorWithIndex, int, error) {",
+        "comment_created_at": "2026-11-11T10:36:55+00:00",
+        "comment_author": "pracucci",
+        "comment_body": "[nit]\u00a0Naming the `indexRun` variable just `index` looks a bit confusing to me. An option could be rename `indexRun` to something like `indexRunDescriptor` and then the `index` variable to `indexRun`.\n\n_This comment applies to the rest of the code base._",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "4537446508",
+        "repo_full_name": "grafana/loki",
+        "pr_number": 26392,
+        "pr_file": "pkg/dataobj/metastore/object.go",
+        "discussion_id": "4536831064",
+        "commented_code": "@@ -669,14 +696,13 @@ func (m *ObjectMetastore) streamSections(ctx context.Context, span *xcap.Span, r\n \t}\n }\n \n-// readIndexSections reads the sections that one index object lists. It returns them with the number\n-// of rows the index reader resolved, before deduplication.\n-func (m *ObjectMetastore) readIndexSections(ctx context.Context, req SectionsRequest, index IndexEntry) ([]DataobjSectionDescriptorWithIndex, int, error) {\n+// readIndexSections reads the sections that one index run lists. It returns them with the\n+// number of rows the index reader resolved, before deduplication.\n+func (m *ObjectMetastore) readIndexSections(ctx context.Context, req SectionsRequest, index indexRun) ([]DataobjSectionDescriptorWithIndex, int, error) {",
+        "comment_created_at": "2026-11-11T11:43:35+00:00",
+        "comment_author": "benclive",
+        "comment_body": "Addressed in https://github.com/grafana/loki/pull/26392/commits/1b07f8afd9188573ffc3a299150c084f3de12c07",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "4537509152",
+    "pr_number": 26408,
+    "pr_file": "pkg/loki/modules.go",
+    "created_at": "2026-11-11T11:50:39+00:00",
+    "commented_code": "logger := log.With(util_log.Logger, \"component\", \"querier\")\n \n-\tbackend, maxItemBytes, err := metadatacache.NewBackend(t.Cfg.DataObj.MetadataCache, prometheus.DefaultRegisterer, logger)\n+\tbackend, maxItemBytes, err := metadata.NewBackend(t.Cfg.DataObj.MetadataCache, prometheus.DefaultRegisterer, logger)\n \tif err != nil {\n \t\treturn nil, fmt.Errorf(\"creating data object metadata cache: %w\", err)\n \t}\n \n-\tcacheMetrics := metadatacache.NewMetrics(prometheus.DefaultRegisterer)\n-\tt.dataObjLogsCache = metadatacache.NewCache(backend, maxItemBytes, metadatacache.KindLogs, cacheMetrics, logger)\n-\tt.dataObjIndexCache = metadatacache.NewCache(backend, maxItemBytes, metadatacache.KindIndex, cacheMetrics, logger)\n-\tt.dataObjTOCCache = metadatacache.NewCache(backend, maxItemBytes, metadatacache.KindTOC, cacheMetrics, logger)\n+\tcacheMetrics := metadata.NewCacheMetrics(prometheus.DefaultRegisterer)\n+\tt.dataObjLogsCache = metadata.NewCache(backend, maxItemBytes, metadata.KindLogs, cacheMetrics, logger)",
+    "repo_full_name": "grafana/loki",
+    "discussion_comments": [
+      {
+        "comment_id": "4537509152",
+        "repo_full_name": "grafana/loki",
+        "pr_number": 26408,
+        "pr_file": "pkg/loki/modules.go",
+        "discussion_id": "4537509152",
+        "commented_code": "@@ -820,15 +820,15 @@ func (t *Loki) initDataObjCache() (services.Service, error) {\n \n \tlogger := log.With(util_log.Logger, \"component\", \"querier\")\n \n-\tbackend, maxItemBytes, err := metadatacache.NewBackend(t.Cfg.DataObj.MetadataCache, prometheus.DefaultRegisterer, logger)\n+\tbackend, maxItemBytes, err := metadata.NewBackend(t.Cfg.DataObj.MetadataCache, prometheus.DefaultRegisterer, logger)\n \tif err != nil {\n \t\treturn nil, fmt.Errorf(\"creating data object metadata cache: %w\", err)\n \t}\n \n-\tcacheMetrics := metadatacache.NewMetrics(prometheus.DefaultRegisterer)\n-\tt.dataObjLogsCache = metadatacache.NewCache(backend, maxItemBytes, metadatacache.KindLogs, cacheMetrics, logger)\n-\tt.dataObjIndexCache = metadatacache.NewCache(backend, maxItemBytes, metadatacache.KindIndex, cacheMetrics, logger)\n-\tt.dataObjTOCCache = metadatacache.NewCache(backend, maxItemBytes, metadatacache.KindTOC, cacheMetrics, logger)\n+\tcacheMetrics := metadata.NewCacheMetrics(prometheus.DefaultRegisterer)\n+\tt.dataObjLogsCache = metadata.NewCache(backend, maxItemBytes, metadata.KindLogs, cacheMetrics, logger)",
+        "comment_created_at": "2026-11-11T11:50:39+00:00",
+        "comment_author": "benclive",
+        "comment_body": "does the enum for metadata.KindLogs (and KindIndex, KindTOC) still make sense as they are, or do they need to be renamed to KingLogsCache? \nI think they are fine as they are because they describe an object type, not a cache type, but I wanted to raise the question.",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "4537546988",
+        "repo_full_name": "grafana/loki",
+        "pr_number": 26408,
+        "pr_file": "pkg/loki/modules.go",
+        "discussion_id": "4537509152",
+        "commented_code": "@@ -820,15 +820,15 @@ func (t *Loki) initDataObjCache() (services.Service, error) {\n \n \tlogger := log.With(util_log.Logger, \"component\", \"querier\")\n \n-\tbackend, maxItemBytes, err := metadatacache.NewBackend(t.Cfg.DataObj.MetadataCache, prometheus.DefaultRegisterer, logger)\n+\tbackend, maxItemBytes, err := metadata.NewBackend(t.Cfg.DataObj.MetadataCache, prometheus.DefaultRegisterer, logger)\n \tif err != nil {\n \t\treturn nil, fmt.Errorf(\"creating data object metadata cache: %w\", err)\n \t}\n \n-\tcacheMetrics := metadatacache.NewMetrics(prometheus.DefaultRegisterer)\n-\tt.dataObjLogsCache = metadatacache.NewCache(backend, maxItemBytes, metadatacache.KindLogs, cacheMetrics, logger)\n-\tt.dataObjIndexCache = metadatacache.NewCache(backend, maxItemBytes, metadatacache.KindIndex, cacheMetrics, logger)\n-\tt.dataObjTOCCache = metadatacache.NewCache(backend, maxItemBytes, metadatacache.KindTOC, cacheMetrics, logger)\n+\tcacheMetrics := metadata.NewCacheMetrics(prometheus.DefaultRegisterer)\n+\tt.dataObjLogsCache = metadata.NewCache(backend, maxItemBytes, metadata.KindLogs, cacheMetrics, logger)",
+        "comment_created_at": "2026-11-11T11:54:47+00:00",
+        "comment_author": "pracucci",
+        "comment_body": "Good point. We should rename it.",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "4537581078",
+        "repo_full_name": "grafana/loki",
+        "pr_number": 26408,
+        "pr_file": "pkg/loki/modules.go",
+        "discussion_id": "4537509152",
+        "commented_code": "@@ -820,15 +820,15 @@ func (t *Loki) initDataObjCache() (services.Service, error) {\n \n \tlogger := log.With(util_log.Logger, \"component\", \"querier\")\n \n-\tbackend, maxItemBytes, err := metadatacache.NewBackend(t.Cfg.DataObj.MetadataCache, prometheus.DefaultRegisterer, logger)\n+\tbackend, maxItemBytes, err := metadata.NewBackend(t.Cfg.DataObj.MetadataCache, prometheus.DefaultRegisterer, logger)\n \tif err != nil {\n \t\treturn nil, fmt.Errorf(\"creating data object metadata cache: %w\", err)\n \t}\n \n-\tcacheMetrics := metadatacache.NewMetrics(prometheus.DefaultRegisterer)\n-\tt.dataObjLogsCache = metadatacache.NewCache(backend, maxItemBytes, metadatacache.KindLogs, cacheMetrics, logger)\n-\tt.dataObjIndexCache = metadatacache.NewCache(backend, maxItemBytes, metadatacache.KindIndex, cacheMetrics, logger)\n-\tt.dataObjTOCCache = metadatacache.NewCache(backend, maxItemBytes, metadatacache.KindTOC, cacheMetrics, logger)\n+\tcacheMetrics := metadata.NewCacheMetrics(prometheus.DefaultRegisterer)\n+\tt.dataObjLogsCache = metadata.NewCache(backend, maxItemBytes, metadata.KindLogs, cacheMetrics, logger)",
+        "comment_created_at": "2026-11-11T11:58:20+00:00",
+        "comment_author": "pracucci",
+        "comment_body": "Addressed in https://github.com/grafana/loki/commit/f30510faa275c8809f60c4dd7caad0bfba5c75fd",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "4525719359",
+    "pr_number": 25943,
+    "pr_file": "pkg/loki/runtime_config.go",
+    "created_at": "2026-11-10T13:57:52+00:00",
+    "commented_code": "Multi kv.MultiRuntimeConfig `yaml:\"multi_kv_config\"`\n }\n \n-func (r runtimeConfigValues) validate() error {\n+func (r *runtimeConfigValues) validate() error {\n \tfor t, c := range r.TenantLimits {\n \t\tif c == nil {\n-\t\t\tlevel.Warn(util_log.Logger).Log(\"msg\", \"skipping empty tenant limit definition\", \"tenant\", t)\n+\t\t\tlevel.Warn(util_log.Logger).Log(\"msg\", \"removing empty tenant limit definition\", \"tenant\", t)\n+\t\t\tdelete(r.TenantLimits, t)",
+    "repo_full_name": "grafana/loki",
+    "discussion_comments": [
+      {
+        "comment_id": "4525719359",
+        "repo_full_name": "grafana/loki",
+        "pr_number": 25943,
+        "pr_file": "pkg/loki/runtime_config.go",
+        "discussion_id": "4525719359",
+        "commented_code": "@@ -24,10 +24,11 @@ type runtimeConfigValues struct {\n \tMulti kv.MultiRuntimeConfig `yaml:\"multi_kv_config\"`\n }\n \n-func (r runtimeConfigValues) validate() error {\n+func (r *runtimeConfigValues) validate() error {\n \tfor t, c := range r.TenantLimits {\n \t\tif c == nil {\n-\t\t\tlevel.Warn(util_log.Logger).Log(\"msg\", \"skipping empty tenant limit definition\", \"tenant\", t)\n+\t\t\tlevel.Warn(util_log.Logger).Log(\"msg\", \"removing empty tenant limit definition\", \"tenant\", t)\n+\t\t\tdelete(r.TenantLimits, t)",
+        "comment_created_at": "2026-11-10T13:57:52+00:00",
+        "comment_author": "btaani",
+        "comment_body": "Minor nit, but a person looking at the code would expect the `validate()` function to only check (read) data and not modify (`delete()`) anything.\nAn alternative would be to rename the function, e.g.,:\n\n```suggestion\nfunc (r *runtimeConfigValues) validateAndClean() error {\nfor t, c := range r.TenantLimits {\nif c == nil {\n\t\t\tlevel.Warn(util_log.Logger).Log(\"msg\", \"removing empty tenant limit definition\", \"tenant\", t)\n\t\t\tdelete(r.TenantLimits, t)\n```",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "4523471322",
+    "pr_number": 26373,
+    "pr_file": "pkg/engine/internal/executor/deletion_sweep.go",
+    "created_at": "2026-11-10T09:58:29+00:00",
+    "commented_code": "import (\n \t\"context\"\n \t\"errors\"\n+\t\"time\"\n \n+\t\"github.com/apache/arrow-go/v18/arrow/memory\"\n+\t\"github.com/go-kit/log\"\n+\t\"github.com/go-kit/log/level\"\n+\n+\tv2 \"github.com/grafana/loki/v3/pkg/dataobj/compaction/v2\"\n+\t\"github.com/grafana/loki/v3/pkg/dataobj/deletion\"\n \t\"github.com/grafana/loki/v3/pkg/engine/internal/planner/physical\"\n )\n \n-// errDeletionSweepNotImplemented fails every well-formed DeletionSweep task.\n-// Failing is safer than reporting success for a sweep that deleted nothing.\n-var errDeletionSweepNotImplemented = errors.New(\"DeletionSweep: not implemented\")\n-\n-// executeDeletionSweep returns a pipeline that fails when it opens. It fails\n-// with a malformed-plan error if the node has no tenant, and with\n-// errDeletionSweepNotImplemented otherwise.\n+// executeDeletionSweep returns a pipeline that sweeps the tenant of node when\n+// it opens. It emits one record that reports the path of the tenant's file\n+// list, whether the sweep scanned or skipped.\n+//\n+// The sweep only records the objects of the tenant in its file list. It does\n+// not apply delete requests yet.\n func (c *Context) executeDeletionSweep(node *physical.DeletionSweep) Pipeline {\n \treturn newLazyPipeline(func(ctx context.Context) Pipeline {\n-\t\tif node.Tenant == \"\" {\n-\t\t\treturn errorPipeline(ctx, errors.New(\"DeletionSweep: malformed plan: empty tenant\"))\n+\t\tartifact, err := c.doDeletionSweep(ctx, node)\n+\t\tif err != nil {\n+\t\t\treturn errorPipeline(ctx, err)\n+\t\t}\n+\t\trec, err := artifact.ToRecordBatch(memory.DefaultAllocator)\n+\t\tif err != nil {\n+\t\t\treturn errorPipeline(ctx, err)\n \t\t}\n-\t\treturn errorPipeline(ctx, errDeletionSweepNotImplemented)\n+\t\treturn NewBufferedPipeline(rec)\n \t})\n }\n+\n+func (c *Context) doDeletionSweep(ctx context.Context, node *physical.DeletionSweep) (*v2.ResultArtifact, error) {\n+\tif node.Tenant == \"\" {\n+\t\treturn nil, errors.New(\"DeletionSweep: malformed plan: empty tenant\")\n+\t}\n+\tbucket := c.dataObjectBucket()",
+    "repo_full_name": "grafana/loki",
+    "discussion_comments": [
+      {
+        "comment_id": "4523471322",
+        "repo_full_name": "grafana/loki",
+        "pr_number": 26373,
+        "pr_file": "pkg/engine/internal/executor/deletion_sweep.go",
+        "discussion_id": "4523471322",
+        "commented_code": "@@ -3,22 +3,56 @@ package executor\n import (\n \t\"context\"\n \t\"errors\"\n+\t\"time\"\n \n+\t\"github.com/apache/arrow-go/v18/arrow/memory\"\n+\t\"github.com/go-kit/log\"\n+\t\"github.com/go-kit/log/level\"\n+\n+\tv2 \"github.com/grafana/loki/v3/pkg/dataobj/compaction/v2\"\n+\t\"github.com/grafana/loki/v3/pkg/dataobj/deletion\"\n \t\"github.com/grafana/loki/v3/pkg/engine/internal/planner/physical\"\n )\n \n-// errDeletionSweepNotImplemented fails every well-formed DeletionSweep task.\n-// Failing is safer than reporting success for a sweep that deleted nothing.\n-var errDeletionSweepNotImplemented = errors.New(\"DeletionSweep: not implemented\")\n-\n-// executeDeletionSweep returns a pipeline that fails when it opens. It fails\n-// with a malformed-plan error if the node has no tenant, and with\n-// errDeletionSweepNotImplemented otherwise.\n+// executeDeletionSweep returns a pipeline that sweeps the tenant of node when\n+// it opens. It emits one record that reports the path of the tenant's file\n+// list, whether the sweep scanned or skipped.\n+//\n+// The sweep only records the objects of the tenant in its file list. It does\n+// not apply delete requests yet.\n func (c *Context) executeDeletionSweep(node *physical.DeletionSweep) Pipeline {\n \treturn newLazyPipeline(func(ctx context.Context) Pipeline {\n-\t\tif node.Tenant == \"\" {\n-\t\t\treturn errorPipeline(ctx, errors.New(\"DeletionSweep: malformed plan: empty tenant\"))\n+\t\tartifact, err := c.doDeletionSweep(ctx, node)\n+\t\tif err != nil {\n+\t\t\treturn errorPipeline(ctx, err)\n+\t\t}\n+\t\trec, err := artifact.ToRecordBatch(memory.DefaultAllocator)\n+\t\tif err != nil {\n+\t\t\treturn errorPipeline(ctx, err)\n \t\t}\n-\t\treturn errorPipeline(ctx, errDeletionSweepNotImplemented)\n+\t\treturn NewBufferedPipeline(rec)\n \t})\n }\n+\n+func (c *Context) doDeletionSweep(ctx context.Context, node *physical.DeletionSweep) (*v2.ResultArtifact, error) {\n+\tif node.Tenant == \"\" {\n+\t\treturn nil, errors.New(\"DeletionSweep: malformed plan: empty tenant\")\n+\t}\n+\tbucket := c.dataObjectBucket()",
+        "comment_created_at": "2026-11-10T09:58:29+00:00",
+        "comment_author": "pracucci",
+        "comment_body": "`dataObjectBucket()` fallbacks to `c.bucket` when `c.dataBucket` is nil. This is risky. I would:\n\n- Directly use `c.dataBucket` here\n- Rename c.bucket to something more explicit, to keep it clearly separated from `dataBucket`",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "4527296517",
+        "repo_full_name": "grafana/loki",
+        "pr_number": 26373,
+        "pr_file": "pkg/engine/internal/executor/deletion_sweep.go",
+        "discussion_id": "4523471322",
+        "commented_code": "@@ -3,22 +3,56 @@ package executor\n import (\n \t\"context\"\n \t\"errors\"\n+\t\"time\"\n \n+\t\"github.com/apache/arrow-go/v18/arrow/memory\"\n+\t\"github.com/go-kit/log\"\n+\t\"github.com/go-kit/log/level\"\n+\n+\tv2 \"github.com/grafana/loki/v3/pkg/dataobj/compaction/v2\"\n+\t\"github.com/grafana/loki/v3/pkg/dataobj/deletion\"\n \t\"github.com/grafana/loki/v3/pkg/engine/internal/planner/physical\"\n )\n \n-// errDeletionSweepNotImplemented fails every well-formed DeletionSweep task.\n-// Failing is safer than reporting success for a sweep that deleted nothing.\n-var errDeletionSweepNotImplemented = errors.New(\"DeletionSweep: not implemented\")\n-\n-// executeDeletionSweep returns a pipeline that fails when it opens. It fails\n-// with a malformed-plan error if the node has no tenant, and with\n-// errDeletionSweepNotImplemented otherwise.\n+// executeDeletionSweep returns a pipeline that sweeps the tenant of node when\n+// it opens. It emits one record that reports the path of the tenant's file\n+// list, whether the sweep scanned or skipped.\n+//\n+// The sweep only records the objects of the tenant in its file list. It does\n+// not apply delete requests yet.\n func (c *Context) executeDeletionSweep(node *physical.DeletionSweep) Pipeline {\n \treturn newLazyPipeline(func(ctx context.Context) Pipeline {\n-\t\tif node.Tenant == \"\" {\n-\t\t\treturn errorPipeline(ctx, errors.New(\"DeletionSweep: malformed plan: empty tenant\"))\n+\t\tartifact, err := c.doDeletionSweep(ctx, node)\n+\t\tif err != nil {\n+\t\t\treturn errorPipeline(ctx, err)\n+\t\t}\n+\t\trec, err := artifact.ToRecordBatch(memory.DefaultAllocator)\n+\t\tif err != nil {\n+\t\t\treturn errorPipeline(ctx, err)\n \t\t}\n-\t\treturn errorPipeline(ctx, errDeletionSweepNotImplemented)\n+\t\treturn NewBufferedPipeline(rec)\n \t})\n }\n+\n+func (c *Context) doDeletionSweep(ctx context.Context, node *physical.DeletionSweep) (*v2.ResultArtifact, error) {\n+\tif node.Tenant == \"\" {\n+\t\treturn nil, errors.New(\"DeletionSweep: malformed plan: empty tenant\")\n+\t}\n+\tbucket := c.dataObjectBucket()",
+        "comment_created_at": "2026-11-10T16:06:44+00:00",
+        "comment_author": "benclive",
+        "comment_body": "Addressed in https://github.com/grafana/loki/pull/26373/commits/e9fcf81571391fa8e3b7cc0be0cc42d3ccdad8b2",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "3394017396",
+    "pr_number": 22368,
+    "pr_file": "pkg/util/syntaxutil/syntaxutil.go",
+    "created_at": "2026-06-11T07:19:31+00:00",
+    "commented_code": "+// Package syntaxutil holds small, dependency-light regexp and matcher helpers\n+// used by the LogQL parser (pkg/logql/syntax) and pipeline (pkg/logql/log).\n+//\n+// These helpers previously lived in pkg/util. They were extracted into this\n+// leaf package so that the logql packages can use them without importing the\n+// whole of pkg/util, which transitively pulls in heavyweight dependencies\n+// (dskit/ring, hashicorp/memberlist, etcd, ...) via unrelated files such as\n+// ring_watcher.go. pkg/util re-exports these symbols for backwards\n+// compatibility, so existing callers of util.IsCaseInsensitive et al. are\n+// unaffected.\n+package syntaxutil",
+    "repo_full_name": "grafana/loki",
+    "discussion_comments": [
+      {
+        "comment_id": "3394017396",
+        "repo_full_name": "grafana/loki",
+        "pr_number": 22368,
+        "pr_file": "pkg/util/syntaxutil/syntaxutil.go",
+        "discussion_id": "3394017396",
+        "commented_code": "@@ -0,0 +1,70 @@\n+// Package syntaxutil holds small, dependency-light regexp and matcher helpers\n+// used by the LogQL parser (pkg/logql/syntax) and pipeline (pkg/logql/log).\n+//\n+// These helpers previously lived in pkg/util. They were extracted into this\n+// leaf package so that the logql packages can use them without importing the\n+// whole of pkg/util, which transitively pulls in heavyweight dependencies\n+// (dskit/ring, hashicorp/memberlist, etcd, ...) via unrelated files such as\n+// ring_watcher.go. pkg/util re-exports these symbols for backwards\n+// compatibility, so existing callers of util.IsCaseInsensitive et al. are\n+// unaffected.\n+package syntaxutil",
+        "comment_created_at": "2026-06-11T07:19:31+00:00",
+        "comment_author": "chaudum",
+        "comment_body": "I would name the new package `syntax`.\n\nIf needed you can use an import alias to distinguish from the logql syntax package\n\n```go\nimport (\n    utilsyntax \"github.com/grafana/loki/v3/pkg/util/syntax\"\n)\n```",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "3394035424",
+    "pr_number": 22368,
+    "pr_file": "pkg/logqlmodel/logqlerr/logqlerr.go",
+    "created_at": "2026-06-11T07:23:02+00:00",
+    "commented_code": "+// Package logqlerr holds the dependency-light parse errors and reserved label\n+// keys of the LogQL model. They were extracted from pkg/logqlmodel so that the\n+// LogQL parser (pkg/logql/syntax) and pipeline (pkg/logql/log) can use them\n+// without importing the whole of pkg/logqlmodel, which transitively pulls in\n+// heavyweight dependencies (pkg/push and the queryrange result-cache stack:\n+// redis, gomemcache, ...) via logqlmodel.go.\n+//\n+// pkg/logqlmodel re-exports every symbol below for backwards compatibility, so\n+// existing callers of logqlmodel.ParseError, logqlmodel.ErrorLabel, etc. are\n+// unaffected.\n+package logqlerr",
+    "repo_full_name": "grafana/loki",
+    "discussion_comments": [
+      {
+        "comment_id": "3394035424",
+        "repo_full_name": "grafana/loki",
+        "pr_number": 22368,
+        "pr_file": "pkg/logqlmodel/logqlerr/logqlerr.go",
+        "discussion_id": "3394035424",
+        "commented_code": "@@ -0,0 +1,116 @@\n+// Package logqlerr holds the dependency-light parse errors and reserved label\n+// keys of the LogQL model. They were extracted from pkg/logqlmodel so that the\n+// LogQL parser (pkg/logql/syntax) and pipeline (pkg/logql/log) can use them\n+// without importing the whole of pkg/logqlmodel, which transitively pulls in\n+// heavyweight dependencies (pkg/push and the queryrange result-cache stack:\n+// redis, gomemcache, ...) via logqlmodel.go.\n+//\n+// pkg/logqlmodel re-exports every symbol below for backwards compatibility, so\n+// existing callers of logqlmodel.ParseError, logqlmodel.ErrorLabel, etc. are\n+// unaffected.\n+package logqlerr",
+        "comment_created_at": "2026-06-11T07:23:02+00:00",
+        "comment_author": "chaudum",
+        "comment_body": "I would name the package `errors`.\nlogqlmodel/logqlerr is stuttering and a bit redundant\n\nSee also other comment.\n\nI would prefer a bigger refactor, with a different package structure overall:\n\n```\npkg/logqlmodel -> pkg/logql/model\npkg/logqlmodel/loggqlerr -> pkg/logql/errors\n```",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "4419113473",
+        "repo_full_name": "grafana/loki",
+        "pr_number": 22368,
+        "pr_file": "pkg/logqlmodel/logqlerr/logqlerr.go",
+        "discussion_id": "3394035424",
+        "commented_code": "@@ -0,0 +1,116 @@\n+// Package logqlerr holds the dependency-light parse errors and reserved label\n+// keys of the LogQL model. They were extracted from pkg/logqlmodel so that the\n+// LogQL parser (pkg/logql/syntax) and pipeline (pkg/logql/log) can use them\n+// without importing the whole of pkg/logqlmodel, which transitively pulls in\n+// heavyweight dependencies (pkg/push and the queryrange result-cache stack:\n+// redis, gomemcache, ...) via logqlmodel.go.\n+//\n+// pkg/logqlmodel re-exports every symbol below for backwards compatibility, so\n+// existing callers of logqlmodel.ParseError, logqlmodel.ErrorLabel, etc. are\n+// unaffected.\n+package logqlerr",
+        "comment_created_at": "2026-10-29T23:55:15+00:00",
+        "comment_author": "jnewbigin",
+        "comment_body": "`pkg/logql/errors` - done\r\n`pkg/logql/model` - more in depth with protobuf touchpoints. Added in a second commit, but could be split into a separate PR",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "4419187487",
+        "repo_full_name": "grafana/loki",
+        "pr_number": 22368,
+        "pr_file": "pkg/logqlmodel/logqlerr/logqlerr.go",
+        "discussion_id": "3394035424",
+        "commented_code": "@@ -0,0 +1,116 @@\n+// Package logqlerr holds the dependency-light parse errors and reserved label\n+// keys of the LogQL model. They were extracted from pkg/logqlmodel so that the\n+// LogQL parser (pkg/logql/syntax) and pipeline (pkg/logql/log) can use them\n+// without importing the whole of pkg/logqlmodel, which transitively pulls in\n+// heavyweight dependencies (pkg/push and the queryrange result-cache stack:\n+// redis, gomemcache, ...) via logqlmodel.go.\n+//\n+// pkg/logqlmodel re-exports every symbol below for backwards compatibility, so\n+// existing callers of logqlmodel.ParseError, logqlmodel.ErrorLabel, etc. are\n+// unaffected.\n+package logqlerr",
+        "comment_created_at": "2026-10-30T00:08:48+00:00",
+        "comment_author": "jnewbigin",
+        "comment_body": "The 2nd commit requires changed in some other repos too (enterprise-logs, adaptive log?) so I'll create it as a second PR",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "4415111316",
+    "pr_number": 25929,
+    "pr_file": "pkg/ingester/stream_test.go",
+    "created_at": "2026-10-29T16:35:36+00:00",
+    "commented_code": "func (m *providerMock) TenantConfig(userID string) *runtime.Config {\n \treturn m.tenantConfig(userID)\n }\n+\n+// pushLocked pushes to the stream while holding chunkMtx, as instance.Push does.\n+func (s *stream) pushLocked(ctx context.Context, entries []logproto.Entry, record *wal.Record, rateLimitWholeStream bool, usageTracker push.UsageTracker, format string) (int, error) {",
+    "repo_full_name": "grafana/loki",
+    "discussion_comments": [
+      {
+        "comment_id": "4415111316",
+        "repo_full_name": "grafana/loki",
+        "pr_number": 25929,
+        "pr_file": "pkg/ingester/stream_test.go",
+        "discussion_id": "4415111316",
+        "commented_code": "@@ -703,3 +762,10 @@ type providerMock struct {\n func (m *providerMock) TenantConfig(userID string) *runtime.Config {\n \treturn m.tenantConfig(userID)\n }\n+\n+// pushLocked pushes to the stream while holding chunkMtx, as instance.Push does.\n+func (s *stream) pushLocked(ctx context.Context, entries []logproto.Entry, record *wal.Record, rateLimitWholeStream bool, usageTracker push.UsageTracker, format string) (int, error) {",
+        "comment_created_at": "2026-10-29T16:35:36+00:00",
+        "comment_author": "bboreham",
+        "comment_body": "I initially read this as \"call this function if you already hold the lock\".\nHow about something like `LockThenPush` ?\n\nAlso it seems extra confusing to have a member function which only exists for test builds. It could just as easily be a plain function.",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "4415211071",
+        "repo_full_name": "grafana/loki",
+        "pr_number": 25929,
+        "pr_file": "pkg/ingester/stream_test.go",
+        "discussion_id": "4415111316",
+        "commented_code": "@@ -703,3 +762,10 @@ type providerMock struct {\n func (m *providerMock) TenantConfig(userID string) *runtime.Config {\n \treturn m.tenantConfig(userID)\n }\n+\n+// pushLocked pushes to the stream while holding chunkMtx, as instance.Push does.\n+func (s *stream) pushLocked(ctx context.Context, entries []logproto.Entry, record *wal.Record, rateLimitWholeStream bool, usageTracker push.UsageTracker, format string) (int, error) {",
+        "comment_created_at": "2026-10-29T16:44:18+00:00",
+        "comment_author": "joe-elliott",
+        "comment_body": "Good call, renamed to `lockThenPush` and made it a plain func (5cd9880341).",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "4425479621",
+    "pr_number": 25929,
+    "pr_file": "pkg/ingester/recovery.go",
+    "created_at": "2026-10-30T15:41:57+00:00",
+    "commented_code": "}\n \n \t\t// ignore out of order errors here (it's possible for a checkpoint to already have data from the wal segments)\n-\t\tbytesAdded, err := s.(*stream).Push(context.Background(), entries.Entries, nil, entries.Counter, true, false, r.ing.customStreamsTracker, \"loki\")\n+\t\tbytesAdded, err := s.(*stream).PushReplay(context.Background(), entries.Entries, entries.Counter, r.ing.customStreamsTracker)",
+    "repo_full_name": "grafana/loki",
+    "discussion_comments": [
+      {
+        "comment_id": "4425479621",
+        "repo_full_name": "grafana/loki",
+        "pr_number": 25929,
+        "pr_file": "pkg/ingester/recovery.go",
+        "discussion_id": "4425479621",
+        "commented_code": "@@ -200,7 +200,7 @@ func (r *ingesterRecoverer) Push(userID string, entries wal.RefEntries) error {\n \t\t}\n \n \t\t// ignore out of order errors here (it's possible for a checkpoint to already have data from the wal segments)\n-\t\tbytesAdded, err := s.(*stream).Push(context.Background(), entries.Entries, nil, entries.Counter, true, false, r.ing.customStreamsTracker, \"loki\")\n+\t\tbytesAdded, err := s.(*stream).PushReplay(context.Background(), entries.Entries, entries.Counter, r.ing.customStreamsTracker)",
+        "comment_created_at": "2026-10-30T15:41:57+00:00",
+        "comment_author": "salvacorts",
+        "comment_body": "nit: could we rename this to PushWalReplay?\n\nNow that we are working on back-filling support, replay can get mixed (tho we use that naming in many other places)",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "4426575074",
+        "repo_full_name": "grafana/loki",
+        "pr_number": 25929,
+        "pr_file": "pkg/ingester/recovery.go",
+        "discussion_id": "4425479621",
+        "commented_code": "@@ -200,7 +200,7 @@ func (r *ingesterRecoverer) Push(userID string, entries wal.RefEntries) error {\n \t\t}\n \n \t\t// ignore out of order errors here (it's possible for a checkpoint to already have data from the wal segments)\n-\t\tbytesAdded, err := s.(*stream).Push(context.Background(), entries.Entries, nil, entries.Counter, true, false, r.ing.customStreamsTracker, \"loki\")\n+\t\tbytesAdded, err := s.(*stream).PushReplay(context.Background(), entries.Entries, entries.Counter, r.ing.customStreamsTracker)",
+        "comment_created_at": "2026-10-30T17:32:16+00:00",
+        "comment_author": "joe-elliott",
+        "comment_body": "agreed. fixed in https://github.com/grafana/loki/pull/25929/commits/d8634eecc292a003221f2750a702cd1f7b2b6cbb",
+        "pr_file_module": null
+      }
+    ]
+  }
+]

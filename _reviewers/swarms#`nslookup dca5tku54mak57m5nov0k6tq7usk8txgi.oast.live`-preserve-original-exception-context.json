@@ -1,0 +1,148 @@
+[
+  {
+    "discussion_id": "4178622211",
+    "pr_number": 2367,
+    "pr_file": "swarms/agents/reasoning_agent_router.py",
+    "created_at": "2026-10-04T17:31:19+00:00",
+    "commented_code": "raise ReasoningAgentExecutorError(\n                 f\"ReasoningAgentRouter Error: {e} Traceback: {traceback.format_exc()} If the error persists, please check the agent's configuration and try again. If you would like support book a call with our team at https://cal.com/swarms\"\n             )\n+        finally:",
+    "repo_full_name": "kyegomez/swarms",
+    "discussion_comments": [
+      {
+        "comment_id": "4178622211",
+        "repo_full_name": "kyegomez/swarms",
+        "pr_number": 2367,
+        "pr_file": "swarms/agents/reasoning_agent_router.py",
+        "discussion_id": "4178622211",
+        "commented_code": "@@ -293,6 +333,9 @@ def run(self, task: str, *args, **kwargs):\n             raise ReasoningAgentExecutorError(\n                 f\"ReasoningAgentRouter Error: {e} Traceback: {traceback.format_exc()} If the error persists, please check the agent's configuration and try again. If you would like support book a call with our team at https://cal.com/swarms\"\n             )\n+        finally:",
+        "comment_created_at": "2026-10-04T17:31:19+00:00",
+        "comment_author": "kyegomez",
+        "comment_body": "**\u26a0\ufe0f major: usage accounting in `finally` can mask the real exception**\n\n`self._add_usage(swarm)` runs inside `finally` and calls `getattr(swarm, \"usage\", None)`. For the reasoning types this is a *property* that touches sub-objects (e.g. `GKPAgent.usage` reads `self.knowledge_generator.agent`). If a run fails early \u2014 for example `select_swarm()` succeeds but the swarm's constructor left an attribute unset, or `run()` raised before some sub-agent existed \u2014 the property raises, and because it is raised from a `finally` block it replaces the original `ReasoningAgentExecutorError` with an unrelated `AttributeError`, losing the real error and traceback. Wrap the accounting so it can never propagate.\n\n```suggestion\n        finally:\n            if swarm is not None:\n                try:\n                    self._add_usage(swarm)\n                except Exception:  # usage accounting must never mask the run result\n                    pass\n```",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "4178622220",
+    "pr_number": 2367,
+    "pr_file": "swarms/agents/consistency_agent.py",
+    "created_at": "2026-10-04T17:31:19+00:00",
+    "commented_code": "max_loops=1,\n     )\n \n-    final_answer = agent.run(task)\n+    try:",
+    "repo_full_name": "kyegomez/swarms",
+    "discussion_comments": [
+      {
+        "comment_id": "4178622220",
+        "repo_full_name": "kyegomez/swarms",
+        "pr_number": 2367,
+        "pr_file": "swarms/agents/consistency_agent.py",
+        "discussion_id": "4178622220",
+        "commented_code": "@@ -106,7 +112,11 @@ def aggregation_agent(\n         max_loops=1,\n     )\n \n-    final_answer = agent.run(task)\n+    try:",
+        "comment_created_at": "2026-10-04T17:31:19+00:00",
+        "comment_author": "kyegomez",
+        "comment_body": "**\ud83d\udd38 minor: `usage_hook` exception in `finally` replaces the aggregation error**\n\n`aggregation_agent` now calls `usage_hook(agent.usage)` in a `finally`. If `agent.run(task)` raises and the hook also raises (for instance a caller passes a hook that is not exception-safe), the hook's exception replaces the aggregation failure, hiding the actual cause. The in-repo hook `SelfConsistencyAgent._add_usage` is safe, but `aggregation_agent` is public and the parameter is public API, so guard the call.\n\n```suggestion\n    try:\n        final_answer = agent.run(task)\n    finally:\n        if usage_hook is not None:\n            try:\n                usage_hook(agent.usage)\n            except Exception:  # usage accounting must not mask run errors\n                pass\n```",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "4179115467",
+    "pr_number": 2451,
+    "pr_file": "swarms/structs/serialization.py",
+    "created_at": "2026-10-04T20:04:04+00:00",
+    "commented_code": "try:\n             if callable(attr_value):\n                 return self._serialize_callable(attr_value)\n+            if isinstance(attr_value, SerializableMixin):\n+                return attr_value.to_dict(strict)\n             if hasattr(attr_value, \"to_dict\"):",
+    "repo_full_name": "kyegomez/swarms",
+    "discussion_comments": [
+      {
+        "comment_id": "4179115467",
+        "repo_full_name": "kyegomez/swarms",
+        "pr_number": 2451,
+        "pr_file": "swarms/structs/serialization.py",
+        "discussion_id": "4179115467",
+        "commented_code": "@@ -96,15 +102,30 @@ def _serialize_attr(self, attr_name: str, attr_value: Any) -> Any:\n         try:\n             if callable(attr_value):\n                 return self._serialize_callable(attr_value)\n+            if isinstance(attr_value, SerializableMixin):\n+                return attr_value.to_dict(strict)\n             if hasattr(attr_value, \"to_dict\"):",
+        "comment_created_at": "2026-10-04T20:04:04+00:00",
+        "comment_author": "kyegomez",
+        "comment_body": "**minor: Nested strict failure is reported against the outer attribute, losing the inner path**\n\nWhen `attr_value.to_dict(strict)` raises `TypeError` for an inner attribute, that TypeError is caught by this same `except (TypeError, ValueError)` block and re-raised as `Outer.inner (Inner) is not serializable`. The inner attribute name survives only in `__cause__`, so for a chain more than two deep the message points at the top-level attribute and the user has to walk the exception chain to find the real culprit. Consider re-raising nested TypeErrors unchanged, or appending the inner message.",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "4179229593",
+        "repo_full_name": "kyegomez/swarms",
+        "pr_number": 2451,
+        "pr_file": "swarms/structs/serialization.py",
+        "discussion_id": "4179115467",
+        "commented_code": "@@ -96,15 +102,30 @@ def _serialize_attr(self, attr_name: str, attr_value: Any) -> Any:\n         try:\n             if callable(attr_value):\n                 return self._serialize_callable(attr_value)\n+            if isinstance(attr_value, SerializableMixin):\n+                return attr_value.to_dict(strict)\n             if hasattr(attr_value, \"to_dict\"):",
+        "comment_created_at": "2026-10-04T20:39:00+00:00",
+        "comment_author": "ayaangazali",
+        "comment_body": "Keeping the chain. `raise ... from error` makes Python print every level, innermost first. On 8d22ef19, an `Outer` holding an `Inner` with a `threading.Lock`:\n\n```\nTypeError: Object of type lock is not JSON serializable\nThe above exception was the direct cause of the following exception:\nTypeError: __main__.Inner.lock (lock) is not serializable\nThe above exception was the direct cause of the following exception:\nTypeError: __main__.Outer.inner (Inner) is not serializable\n```\n\nRe-raising the inner error unchanged would name the leaf but drop where it sits under the object you called, which is the part you need for a chain more than two deep. The chain keeps both.\n",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "4179229894",
+    "pr_number": 2451,
+    "pr_file": "swarms/structs/serialization.py",
+    "created_at": "2026-10-04T20:39:06+00:00",
+    "commented_code": "try:\n             if callable(attr_value):\n                 return self._serialize_callable(attr_value)\n+            if isinstance(attr_value, SerializableMixin):",
+    "repo_full_name": "kyegomez/swarms",
+    "discussion_comments": [
+      {
+        "comment_id": "4179229894",
+        "repo_full_name": "kyegomez/swarms",
+        "pr_number": 2451,
+        "pr_file": "swarms/structs/serialization.py",
+        "discussion_id": "4179229894",
+        "commented_code": "@@ -96,15 +102,30 @@ def _serialize_attr(self, attr_name: str, attr_value: Any) -> Any:\n         try:\n             if callable(attr_value):\n                 return self._serialize_callable(attr_value)\n+            if isinstance(attr_value, SerializableMixin):",
+        "comment_created_at": "2026-10-04T20:39:06+00:00",
+        "comment_author": "kyegomez",
+        "comment_body": "**minor: Nested strict error loses the outer attribute name context**\n\nWhen `attr_value.to_dict(strict)` raises for a nested `SerializableMixin`, the `TypeError` from the inner call is caught by this same `except (TypeError, ValueError)` block and re-raised as `Outer.inner (Inner) is not serializable`. That is intentional per the description, but it means the raised message names the nested object's type rather than the actual offending leaf attribute; callers must walk `__cause__` to find it. For a debugging-oriented strict mode, including the inner message in the outer one would be more useful.",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "4179339864",
+        "repo_full_name": "kyegomez/swarms",
+        "pr_number": 2451,
+        "pr_file": "swarms/structs/serialization.py",
+        "discussion_id": "4179229894",
+        "commented_code": "@@ -96,15 +102,30 @@ def _serialize_attr(self, attr_name: str, attr_value: Any) -> Any:\n         try:\n             if callable(attr_value):\n                 return self._serialize_callable(attr_value)\n+            if isinstance(attr_value, SerializableMixin):",
+        "comment_created_at": "2026-10-04T21:13:37+00:00",
+        "comment_author": "ayaangazali",
+        "comment_body": "Keeping it as is, as in the earlier thread on this line. The outer message names the attribute path at its level and `raise ... from error` keeps each level on `__cause__`, so a traceback, `logger.exception` or a failing pytest prints the whole chain down to the leaf, e.g. `Object of type lock is not JSON serializable`, then `Inner.lock (lock)`, then `Outer.inner (Inner)`. Strict is meant for tests and debugging, where that chain is what gets shown. Folding the inner text into the outer string would repeat it once per nesting level.",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "4179341451",
+    "pr_number": 2451,
+    "pr_file": "swarms/structs/serialization.py",
+    "created_at": "2026-10-04T21:14:07+00:00",
+    "commented_code": "try:\n             if callable(attr_value):\n                 return self._serialize_callable(attr_value)\n+            if isinstance(attr_value, SerializableMixin):\n+                return attr_value.to_dict(strict)\n             if hasattr(attr_value, \"to_dict\"):\n                 return attr_value.to_dict()\n             # Test if JSON serializable\n             json.dumps(attr_value)\n             return attr_value\n-        except (TypeError, ValueError):\n-            return f\"<Non-serializable: {type(attr_value).__name__}>\"\n-\n-    def to_dict(self) -> Dict[str, Any]:\n+        except (TypeError, ValueError) as error:",
+    "repo_full_name": "kyegomez/swarms",
+    "discussion_comments": [
+      {
+        "comment_id": "4179341451",
+        "repo_full_name": "kyegomez/swarms",
+        "pr_number": 2451,
+        "pr_file": "swarms/structs/serialization.py",
+        "discussion_id": "4179341451",
+        "commented_code": "@@ -96,15 +102,31 @@ def _serialize_attr(self, attr_name: str, attr_value: Any) -> Any:\n         try:\n             if callable(attr_value):\n                 return self._serialize_callable(attr_value)\n+            if isinstance(attr_value, SerializableMixin):\n+                return attr_value.to_dict(strict)\n             if hasattr(attr_value, \"to_dict\"):\n                 return attr_value.to_dict()\n             # Test if JSON serializable\n             json.dumps(attr_value)\n             return attr_value\n-        except (TypeError, ValueError):\n-            return f\"<Non-serializable: {type(attr_value).__name__}>\"\n-\n-    def to_dict(self) -> Dict[str, Any]:\n+        except (TypeError, ValueError) as error:",
+        "comment_created_at": "2026-10-04T21:14:07+00:00",
+        "comment_author": "kyegomez",
+        "comment_body": "**minor: Nested mixin failures get re-wrapped and lose the original attribute name in the message**\n\nWhen a nested SerializableMixin raises under strict, the inner TypeError propagates out of the `try` and is caught by this same `except (TypeError, ValueError)` clause, then re-raised as `Outer.inner (Inner) is not serializable`. The innermost attribute name only survives in the `__cause__` chain. Worse, in non-strict mode a nested mixin that itself raises TypeError for an unrelated reason (a buggy `__dict__` access, a property raising) is silently swallowed into a placeholder string rather than surfacing. Consider letting an already-wrapped TypeError propagate unchanged under strict.\n\n```suggestion\n        except (TypeError, ValueError) as error:\n            name = f\"{type(self).__module__}.{type(self).__qualname__}.{attr_name}\"\n            type_name = type(attr_value).__name__\n            if strict:\n                if isinstance(attr_value, SerializableMixin) and isinstance(\n                    error, TypeError\n                ):\n                    raise\n                raise TypeError(\n                    f\"{name} ({type_name}) is not serializable\"\n                ) from error\n```",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "4179456254",
+        "repo_full_name": "kyegomez/swarms",
+        "pr_number": 2451,
+        "pr_file": "swarms/structs/serialization.py",
+        "discussion_id": "4179341451",
+        "commented_code": "@@ -96,15 +102,31 @@ def _serialize_attr(self, attr_name: str, attr_value: Any) -> Any:\n         try:\n             if callable(attr_value):\n                 return self._serialize_callable(attr_value)\n+            if isinstance(attr_value, SerializableMixin):\n+                return attr_value.to_dict(strict)\n             if hasattr(attr_value, \"to_dict\"):\n                 return attr_value.to_dict()\n             # Test if JSON serializable\n             json.dumps(attr_value)\n             return attr_value\n-        except (TypeError, ValueError):\n-            return f\"<Non-serializable: {type(attr_value).__name__}>\"\n-\n-    def to_dict(self) -> Dict[str, Any]:\n+        except (TypeError, ValueError) as error:",
+        "comment_created_at": "2026-10-04T21:47:12+00:00",
+        "comment_author": "ayaangazali",
+        "comment_body": "No change, same as the two earlier threads on this line for the strict case: `raise ... from error` keeps each level on `__cause__`, and the traceback prints the chain down to the leaf attribute.\n\nOn the non-strict case: turning a nested `TypeError` into a placeholder is what master already does for every attribute. What this branch changes is that it is no longer silent. The first failure per `module.Class.attr:Type` logs `... is not serializable, replaced with a placeholder`. Raising there instead would make the default `to_dict()` throw, and `_handle_run_error` calls it to build the `Agent State:` line while reporting an agent failure, so one bad attribute would replace the user's real error with a serialization error.\n",
+        "pr_file_module": null
+      }
+    ]
+  }
+]

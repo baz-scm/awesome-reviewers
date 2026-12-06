@@ -1,0 +1,252 @@
+[
+  {
+    "discussion_id": "4737473224",
+    "pr_number": 54308,
+    "pr_file": "daemon/internal/filters/parse.go",
+    "created_at": "2026-11-30T09:57:49+00:00",
+    "commented_code": "return true\n \t}",
+    "repo_full_name": "moby/moby",
+    "discussion_comments": [
+      {
+        "comment_id": "4737473224",
+        "repo_full_name": "moby/moby",
+        "pr_number": 54308,
+        "pr_file": "daemon/internal/filters/parse.go",
+        "discussion_id": "4737473224",
+        "commented_code": "@@ -158,19 +159,42 @@ func (args Args) Match(field, source string) bool {\n \t\treturn true\n \t}",
+        "comment_created_at": "2026-11-30T09:57:49+00:00",
+        "comment_author": "thaJeztah",
+        "comment_body": "If we want to avoid re-compiling the regex for a request, I think we should instead consider a method to compile the filter, then re-use that filter for loops that currently re-compile it, e.g. something like;\n\n```go\n// Matcher returns a function that reports whether a source matches the\n// given filter field. Regular expressions are compiled lazily on the first\n// non-exact match and reused for subsequent matches. Invalid regular\n// expressions are ignored.\n//\n// The filter arguments must not be modified while the matcher is in use.\nfunc (args Args) Matcher(field string) func(string) bool {\n\tvalues := args.fields[field]\n\tif len(values) == 0 {\n\t\treturn func(string) bool { return true }\n\t}\n\n\tcompile := sync.OnceValue(func() []*regexp.Regexp {\n\t\tpatterns := make([]*regexp.Regexp, 0, len(values))\n\t\tfor value := range values {\n\t\t\tif re, err := regexp.Compile(value); err == nil {\n\t\t\t\tpatterns = append(patterns, re)\n\t\t\t}\n\t\t}\n\t\treturn patterns\n\t})\n\n\treturn func(source string) bool {\n\t\tif values[source] {\n\t\t\treturn true\n\t\t}\n\t\tfor _, re := range compile() {\n\t\t\tif re.MatchString(source) {\n\t\t\t\treturn true\n\t\t\t}\n\t\t}\n\t\treturn false\n\t}\n}\n```\n\n\nThen the call-site https://github.com/moby/moby/blob/9f89432fd3fb3e6aa991f3df78a9a10185e6a33d/daemon/list.go#L231-L248\n\nWould be something like;\n\n```go\n// look for name matches; if ID filtering was used, then limit the\n// search space to the matches map only; errors represent \"not found\"\n// and can be ignored\nif len(names) > 0 {\n\tmatchName := filter.filters.Matcher(\"name\")\n\tfor id, idNames := range filter.names {\n\t\t// if ID filters were used and no matches on that ID were\n\t\t// found, continue to next ID in the list\n\t\tif idSearch && !matches[id] {\n\t\t\tcontinue\n\t\t}\n\t\tfor _, eachName := range idNames {\n\t\t\t// match both on container name with, and without slash-prefix\n\t\t\tif matchName(eachName) || matchName(strings.TrimPrefix(eachName, \"/\")) {\n\t\t\t\tmatches[id] = true\n\t\t\t}\n\t\t}\n\t}\n}\n```",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "4708730663",
+    "pr_number": 54005,
+    "pr_file": "daemon/snapshotter/mount.go",
+    "created_at": "2026-11-26T13:03:20+00:00",
+    "commented_code": "if mntErr := unmount(target); mntErr != nil {\n \t\t\t\t\tlog.G(context.TODO()).Errorf(\"error unmounting %s: %v\", target, mntErr)\n \t\t\t\t}\n+\n+\t\t\t\tif err := m.deactivateTarget(target); err != nil {\n+\t\t\t\t\tlog.G(context.TODO()).WithError(err).Error(\"failed to clean up after failed mount\")\n+\t\t\t\t}\n+\n \t\t\t\tif rmErr := os.Remove(target); rmErr != nil && !os.IsNotExist(rmErr) {\n \t\t\t\t\tlog.G(context.TODO()).Debugf(\"Failed to remove %s: %v: %v\", target, rmErr, err)\n \t\t\t\t}\n \t\t\t}\n \t\t}\n \t}()\n \n-\treturn m.base.Mount(mounts, containerID)\n+\t// The label ties the activation to the container's snapshot, so containerd GC\n+\t// keeps it while the snapshot exists and removes it with the snapshot.\n+\tactiveMounts, err := m.activate(context.TODO(), m.activationKey(target), mounts, mount.WithLabels(map[string]string{",
+    "repo_full_name": "moby/moby",
+    "discussion_comments": [
+      {
+        "comment_id": "4708730663",
+        "repo_full_name": "moby/moby",
+        "pr_number": 54005,
+        "pr_file": "daemon/snapshotter/mount.go",
+        "discussion_id": "4708730663",
+        "commented_code": "@@ -64,14 +78,140 @@ func (m *refCountMounter) Mount(mounts []mount.Mount, containerID string) (targe\n \t\t\t\tif mntErr := unmount(target); mntErr != nil {\n \t\t\t\t\tlog.G(context.TODO()).Errorf(\"error unmounting %s: %v\", target, mntErr)\n \t\t\t\t}\n+\n+\t\t\t\tif err := m.deactivateTarget(target); err != nil {\n+\t\t\t\t\tlog.G(context.TODO()).WithError(err).Error(\"failed to clean up after failed mount\")\n+\t\t\t\t}\n+\n \t\t\t\tif rmErr := os.Remove(target); rmErr != nil && !os.IsNotExist(rmErr) {\n \t\t\t\t\tlog.G(context.TODO()).Debugf(\"Failed to remove %s: %v: %v\", target, rmErr, err)\n \t\t\t\t}\n \t\t\t}\n \t\t}\n \t}()\n \n-\treturn m.base.Mount(mounts, containerID)\n+\t// The label ties the activation to the container's snapshot, so containerd GC\n+\t// keeps it while the snapshot exists and removes it with the snapshot.\n+\tactiveMounts, err := m.activate(context.TODO(), m.activationKey(target), mounts, mount.WithLabels(map[string]string{",
+        "comment_created_at": "2026-11-26T13:03:20+00:00",
+        "comment_author": "vvoland",
+        "comment_body": "Oh, one last thing I'm considering.. Maybe we could have a fast-path for `overlayfs` that skips the MM activation?\n\nThis will also make the behavior not change for the default overlayfs behavior which doesn't really depend on mount manager currently.. and once there's an actual need to do it we can remove it.\n\nWDYT?",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "4709045575",
+        "repo_full_name": "moby/moby",
+        "pr_number": 54005,
+        "pr_file": "daemon/snapshotter/mount.go",
+        "discussion_id": "4708730663",
+        "commented_code": "@@ -64,14 +78,140 @@ func (m *refCountMounter) Mount(mounts []mount.Mount, containerID string) (targe\n \t\t\t\tif mntErr := unmount(target); mntErr != nil {\n \t\t\t\t\tlog.G(context.TODO()).Errorf(\"error unmounting %s: %v\", target, mntErr)\n \t\t\t\t}\n+\n+\t\t\t\tif err := m.deactivateTarget(target); err != nil {\n+\t\t\t\t\tlog.G(context.TODO()).WithError(err).Error(\"failed to clean up after failed mount\")\n+\t\t\t\t}\n+\n \t\t\t\tif rmErr := os.Remove(target); rmErr != nil && !os.IsNotExist(rmErr) {\n \t\t\t\t\tlog.G(context.TODO()).Debugf(\"Failed to remove %s: %v: %v\", target, rmErr, err)\n \t\t\t\t}\n \t\t\t}\n \t\t}\n \t}()\n \n-\treturn m.base.Mount(mounts, containerID)\n+\t// The label ties the activation to the container's snapshot, so containerd GC\n+\t// keeps it while the snapshot exists and removes it with the snapshot.\n+\tactiveMounts, err := m.activate(context.TODO(), m.activationKey(target), mounts, mount.WithLabels(map[string]string{",
+        "comment_created_at": "2026-11-26T13:29:43+00:00",
+        "comment_author": "mike-sul",
+        "comment_body": "Sounds good. Activation is a no-op for `overlayfs` anyway, so skipping it keeps the default path as it was. It should skip the temp lease too, not just `Activate`/`Deactivate`. Go ahead and push it, or I can add it.",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "4710108276",
+        "repo_full_name": "moby/moby",
+        "pr_number": 54005,
+        "pr_file": "daemon/snapshotter/mount.go",
+        "discussion_id": "4708730663",
+        "commented_code": "@@ -64,14 +78,140 @@ func (m *refCountMounter) Mount(mounts []mount.Mount, containerID string) (targe\n \t\t\t\tif mntErr := unmount(target); mntErr != nil {\n \t\t\t\t\tlog.G(context.TODO()).Errorf(\"error unmounting %s: %v\", target, mntErr)\n \t\t\t\t}\n+\n+\t\t\t\tif err := m.deactivateTarget(target); err != nil {\n+\t\t\t\t\tlog.G(context.TODO()).WithError(err).Error(\"failed to clean up after failed mount\")\n+\t\t\t\t}\n+\n \t\t\t\tif rmErr := os.Remove(target); rmErr != nil && !os.IsNotExist(rmErr) {\n \t\t\t\t\tlog.G(context.TODO()).Debugf(\"Failed to remove %s: %v: %v\", target, rmErr, err)\n \t\t\t\t}\n \t\t\t}\n \t\t}\n \t}()\n \n-\treturn m.base.Mount(mounts, containerID)\n+\t// The label ties the activation to the container's snapshot, so containerd GC\n+\t// keeps it while the snapshot exists and removes it with the snapshot.\n+\tactiveMounts, err := m.activate(context.TODO(), m.activationKey(target), mounts, mount.WithLabels(map[string]string{",
+        "comment_created_at": "2026-11-26T14:59:27+00:00",
+        "comment_author": "vvoland",
+        "comment_body": "Please add it :)",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "4720010592",
+        "repo_full_name": "moby/moby",
+        "pr_number": 54005,
+        "pr_file": "daemon/snapshotter/mount.go",
+        "discussion_id": "4708730663",
+        "commented_code": "@@ -64,14 +78,140 @@ func (m *refCountMounter) Mount(mounts []mount.Mount, containerID string) (targe\n \t\t\t\tif mntErr := unmount(target); mntErr != nil {\n \t\t\t\t\tlog.G(context.TODO()).Errorf(\"error unmounting %s: %v\", target, mntErr)\n \t\t\t\t}\n+\n+\t\t\t\tif err := m.deactivateTarget(target); err != nil {\n+\t\t\t\t\tlog.G(context.TODO()).WithError(err).Error(\"failed to clean up after failed mount\")\n+\t\t\t\t}\n+\n \t\t\t\tif rmErr := os.Remove(target); rmErr != nil && !os.IsNotExist(rmErr) {\n \t\t\t\t\tlog.G(context.TODO()).Debugf(\"Failed to remove %s: %v: %v\", target, rmErr, err)\n \t\t\t\t}\n \t\t\t}\n \t\t}\n \t}()\n \n-\treturn m.base.Mount(mounts, containerID)\n+\t// The label ties the activation to the container's snapshot, so containerd GC\n+\t// keeps it while the snapshot exists and removes it with the snapshot.\n+\tactiveMounts, err := m.activate(context.TODO(), m.activationKey(target), mounts, mount.WithLabels(map[string]string{",
+        "comment_created_at": "2026-11-27T13:32:37+00:00",
+        "comment_author": "mike-sul",
+        "comment_body": "Added. An exact `overlayfs` match now skips Mount Manager calls and temporary leases (https://github.com/moby/moby/pull/54005/changes/24878be40f41ec20c2d6e7a47b8f26544b4d7bce).",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "4720407992",
+    "pr_number": 54005,
+    "pr_file": "daemon/snapshotter/mount.go",
+    "created_at": "2026-11-27T14:13:42+00:00",
+    "commented_code": "if mntErr := unmount(target); mntErr != nil {\n \t\t\t\t\tlog.G(context.TODO()).Errorf(\"error unmounting %s: %v\", target, mntErr)\n \t\t\t\t}\n+\n+\t\t\t\tif err := m.deactivateTarget(context.TODO(), target); err != nil {\n+\t\t\t\t\tlog.G(context.TODO()).WithFields(log.Fields{\n+\t\t\t\t\t\t\"error\":  err,\n+\t\t\t\t\t\t\"target\": target,\n+\t\t\t\t\t}).Error(\"failed to clean up after failed mount\")\n+\t\t\t\t}\n+\n \t\t\t\tif rmErr := os.Remove(target); rmErr != nil && !os.IsNotExist(rmErr) {\n \t\t\t\t\tlog.G(context.TODO()).Debugf(\"Failed to remove %s: %v: %v\", target, rmErr, err)\n \t\t\t\t}\n \t\t\t}\n \t\t}\n \t}()\n \n-\treturn m.base.Mount(mounts, containerID)\n+\t// The label ties the activation to the container's snapshot, so containerd GC\n+\t// keeps it while the snapshot exists and removes it with the snapshot.\n+\tactiveMounts, err := m.activate(context.TODO(), m.activationKey(target), mounts, mount.WithLabels(map[string]string{\n+\t\t\"containerd.io/gc.bref.snapshot.\" + m.base.snapshotter: containerID,\n+\t}))\n+\tif err == nil {\n+\t\tmounts = activeMounts\n+\t} else if !cerrdefs.IsNotImplemented(err) {\n+\t\treturn target, err\n+\t}\n+\n+\t_, err = m.base.Mount(mounts, containerID)\n+\treturn target, err\n+}\n+\n+func (m *refCountMounter) WithTempMount(ctx context.Context, mounts []mount.Mount, f func(root string) error) error {\n+\treturn m.withTempMount(ctx, mounts, false, f)\n+}\n+\n+func (m *refCountMounter) WithReadonlyTempMount(ctx context.Context, mounts []mount.Mount, f func(root string) error) error {\n+\treturn m.withTempMount(ctx, mounts, true, f)\n+}\n+\n+// withTempMount keeps the mounts activated while they are mounted temporarily.\n+func (m *refCountMounter) withTempMount(ctx context.Context, mounts []mount.Mount, readonly bool, f func(root string) error) error {\n+\tif m.skipMountManager() {\n+\t\treturn tempMount(ctx, mounts, readonly, f)\n+\t}\n+\n+\tkey := \"moby-\" + m.base.snapshotter + \"-tmp-\" + stringid.GenerateRandomID()\n+\n+\t// A caller may hold a non-expiring snapshot lease. Give the activation\n+\t// its own lease so GC can reclaim it if dockerd exits before Deactivate.\n+\tlease, err := m.leases.Create(ctx, leases.WithID(key), leases.WithExpiration(8*time.Hour))\n+\tif err != nil {\n+\t\treturn fmt.Errorf(\"failed to create temporary mount lease: %w\", err)\n+\t}\n+\tdefer func() {\n+\t\tif err := m.leases.Delete(context.WithoutCancel(ctx), lease); err != nil && !cerrdefs.IsNotFound(err) {\n+\t\t\tlog.G(ctx).WithFields(log.Fields{\n+\t\t\t\t\"error\": err,\n+\t\t\t\t\"lease\": lease.ID,\n+\t\t\t}).Warn(\"failed to release temporary mount lease\")\n+\t\t}\n+\t}()\n+\n+\tactiveMounts, err := m.activate(leases.WithLease(ctx, lease.ID), key, mounts)\n+\tif !cerrdefs.IsNotImplemented(err) {\n+\t\t// A failed Activate may still have recorded the activation.\n+\t\tdefer func() {\n+\t\t\t// Only log: the work is done, and the lease lets GC reclaim a leftover\n+\t\t\t// activation. containerd's Deactivate can also fail with ENOENT when GC\n+\t\t\t// unmounts the activation after Deactivate deleted its record.\n+\t\t\tif err := m.deactivate(context.WithoutCancel(ctx), key); err != nil {\n+\t\t\t\tlog.G(ctx).WithFields(log.Fields{\n+\t\t\t\t\t\"error\": err,\n+\t\t\t\t\t\"key\":   key,\n+\t\t\t\t}).Warn(\"failed to deactivate temporary mounts\")\n+\t\t\t}\n+\t\t}()\n+\n+\t\tif err != nil {\n+\t\t\treturn err\n+\t\t}\n+\n+\t\tmounts = activeMounts\n+\t}\n+\n+\treturn tempMount(ctx, mounts, readonly, f)\n+}\n+\n+func tempMount(ctx context.Context, mounts []mount.Mount, readonly bool, f func(root string) error) error {\n+\tif readonly {\n+\t\treturn mount.WithReadonlyTempMount(ctx, mounts, f)\n+\t}\n+\treturn mount.WithTempMount(ctx, mounts, f)\n+}\n+\n+// skipMountManager reports whether the mounts of the snapshotter bypass containerd's\n+// Mount Manager. The overlayfs snapshotter returns only mounts that dockerd performs\n+// itself, so there is nothing to activate for it.\n+func (m *refCountMounter) skipMountManager() bool {\n+\treturn m.base.snapshotter == \"overlayfs\"\n+}",
+    "repo_full_name": "moby/moby",
+    "discussion_comments": [
+      {
+        "comment_id": "4720407992",
+        "repo_full_name": "moby/moby",
+        "pr_number": 54005,
+        "pr_file": "daemon/snapshotter/mount.go",
+        "discussion_id": "4720407992",
+        "commented_code": "@@ -64,14 +78,171 @@ func (m *refCountMounter) Mount(mounts []mount.Mount, containerID string) (targe\n \t\t\t\tif mntErr := unmount(target); mntErr != nil {\n \t\t\t\t\tlog.G(context.TODO()).Errorf(\"error unmounting %s: %v\", target, mntErr)\n \t\t\t\t}\n+\n+\t\t\t\tif err := m.deactivateTarget(context.TODO(), target); err != nil {\n+\t\t\t\t\tlog.G(context.TODO()).WithFields(log.Fields{\n+\t\t\t\t\t\t\"error\":  err,\n+\t\t\t\t\t\t\"target\": target,\n+\t\t\t\t\t}).Error(\"failed to clean up after failed mount\")\n+\t\t\t\t}\n+\n \t\t\t\tif rmErr := os.Remove(target); rmErr != nil && !os.IsNotExist(rmErr) {\n \t\t\t\t\tlog.G(context.TODO()).Debugf(\"Failed to remove %s: %v: %v\", target, rmErr, err)\n \t\t\t\t}\n \t\t\t}\n \t\t}\n \t}()\n \n-\treturn m.base.Mount(mounts, containerID)\n+\t// The label ties the activation to the container's snapshot, so containerd GC\n+\t// keeps it while the snapshot exists and removes it with the snapshot.\n+\tactiveMounts, err := m.activate(context.TODO(), m.activationKey(target), mounts, mount.WithLabels(map[string]string{\n+\t\t\"containerd.io/gc.bref.snapshot.\" + m.base.snapshotter: containerID,\n+\t}))\n+\tif err == nil {\n+\t\tmounts = activeMounts\n+\t} else if !cerrdefs.IsNotImplemented(err) {\n+\t\treturn target, err\n+\t}\n+\n+\t_, err = m.base.Mount(mounts, containerID)\n+\treturn target, err\n+}\n+\n+func (m *refCountMounter) WithTempMount(ctx context.Context, mounts []mount.Mount, f func(root string) error) error {\n+\treturn m.withTempMount(ctx, mounts, false, f)\n+}\n+\n+func (m *refCountMounter) WithReadonlyTempMount(ctx context.Context, mounts []mount.Mount, f func(root string) error) error {\n+\treturn m.withTempMount(ctx, mounts, true, f)\n+}\n+\n+// withTempMount keeps the mounts activated while they are mounted temporarily.\n+func (m *refCountMounter) withTempMount(ctx context.Context, mounts []mount.Mount, readonly bool, f func(root string) error) error {\n+\tif m.skipMountManager() {\n+\t\treturn tempMount(ctx, mounts, readonly, f)\n+\t}\n+\n+\tkey := \"moby-\" + m.base.snapshotter + \"-tmp-\" + stringid.GenerateRandomID()\n+\n+\t// A caller may hold a non-expiring snapshot lease. Give the activation\n+\t// its own lease so GC can reclaim it if dockerd exits before Deactivate.\n+\tlease, err := m.leases.Create(ctx, leases.WithID(key), leases.WithExpiration(8*time.Hour))\n+\tif err != nil {\n+\t\treturn fmt.Errorf(\"failed to create temporary mount lease: %w\", err)\n+\t}\n+\tdefer func() {\n+\t\tif err := m.leases.Delete(context.WithoutCancel(ctx), lease); err != nil && !cerrdefs.IsNotFound(err) {\n+\t\t\tlog.G(ctx).WithFields(log.Fields{\n+\t\t\t\t\"error\": err,\n+\t\t\t\t\"lease\": lease.ID,\n+\t\t\t}).Warn(\"failed to release temporary mount lease\")\n+\t\t}\n+\t}()\n+\n+\tactiveMounts, err := m.activate(leases.WithLease(ctx, lease.ID), key, mounts)\n+\tif !cerrdefs.IsNotImplemented(err) {\n+\t\t// A failed Activate may still have recorded the activation.\n+\t\tdefer func() {\n+\t\t\t// Only log: the work is done, and the lease lets GC reclaim a leftover\n+\t\t\t// activation. containerd's Deactivate can also fail with ENOENT when GC\n+\t\t\t// unmounts the activation after Deactivate deleted its record.\n+\t\t\tif err := m.deactivate(context.WithoutCancel(ctx), key); err != nil {\n+\t\t\t\tlog.G(ctx).WithFields(log.Fields{\n+\t\t\t\t\t\"error\": err,\n+\t\t\t\t\t\"key\":   key,\n+\t\t\t\t}).Warn(\"failed to deactivate temporary mounts\")\n+\t\t\t}\n+\t\t}()\n+\n+\t\tif err != nil {\n+\t\t\treturn err\n+\t\t}\n+\n+\t\tmounts = activeMounts\n+\t}\n+\n+\treturn tempMount(ctx, mounts, readonly, f)\n+}\n+\n+func tempMount(ctx context.Context, mounts []mount.Mount, readonly bool, f func(root string) error) error {\n+\tif readonly {\n+\t\treturn mount.WithReadonlyTempMount(ctx, mounts, f)\n+\t}\n+\treturn mount.WithTempMount(ctx, mounts, f)\n+}\n+\n+// skipMountManager reports whether the mounts of the snapshotter bypass containerd's\n+// Mount Manager. The overlayfs snapshotter returns only mounts that dockerd performs\n+// itself, so there is nothing to activate for it.\n+func (m *refCountMounter) skipMountManager() bool {\n+\treturn m.base.snapshotter == \"overlayfs\"\n+}",
+        "comment_created_at": "2026-11-27T14:13:42+00:00",
+        "comment_author": "thaJeztah",
+        "comment_body": "(possibly could be a follow-up); Should we also skip for `fuse-overlayfs` and `native`? I assume these fall back gracefully, but perhaps there's still extra overhead on RPCs and leases).\n\nI guess ideally we'd be able to learn this from the snapshotter itself instead of hard-coding (but ISTR they don't provide much information on that matter).\n\n```go\nfunc (m *refCountMounter) skipMountManager() bool {\n\tswitch m.base.snapshotter {\n\tcase \"overlayfs\", \"fuse-overlayfs\", \"native\":\n\t\treturn true\n\tdefault:\n\t\treturn false\n\t}\n}\n```",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "4721496199",
+        "repo_full_name": "moby/moby",
+        "pr_number": 54005,
+        "pr_file": "daemon/snapshotter/mount.go",
+        "discussion_id": "4720407992",
+        "commented_code": "@@ -64,14 +78,171 @@ func (m *refCountMounter) Mount(mounts []mount.Mount, containerID string) (targe\n \t\t\t\tif mntErr := unmount(target); mntErr != nil {\n \t\t\t\t\tlog.G(context.TODO()).Errorf(\"error unmounting %s: %v\", target, mntErr)\n \t\t\t\t}\n+\n+\t\t\t\tif err := m.deactivateTarget(context.TODO(), target); err != nil {\n+\t\t\t\t\tlog.G(context.TODO()).WithFields(log.Fields{\n+\t\t\t\t\t\t\"error\":  err,\n+\t\t\t\t\t\t\"target\": target,\n+\t\t\t\t\t}).Error(\"failed to clean up after failed mount\")\n+\t\t\t\t}\n+\n \t\t\t\tif rmErr := os.Remove(target); rmErr != nil && !os.IsNotExist(rmErr) {\n \t\t\t\t\tlog.G(context.TODO()).Debugf(\"Failed to remove %s: %v: %v\", target, rmErr, err)\n \t\t\t\t}\n \t\t\t}\n \t\t}\n \t}()\n \n-\treturn m.base.Mount(mounts, containerID)\n+\t// The label ties the activation to the container's snapshot, so containerd GC\n+\t// keeps it while the snapshot exists and removes it with the snapshot.\n+\tactiveMounts, err := m.activate(context.TODO(), m.activationKey(target), mounts, mount.WithLabels(map[string]string{\n+\t\t\"containerd.io/gc.bref.snapshot.\" + m.base.snapshotter: containerID,\n+\t}))\n+\tif err == nil {\n+\t\tmounts = activeMounts\n+\t} else if !cerrdefs.IsNotImplemented(err) {\n+\t\treturn target, err\n+\t}\n+\n+\t_, err = m.base.Mount(mounts, containerID)\n+\treturn target, err\n+}\n+\n+func (m *refCountMounter) WithTempMount(ctx context.Context, mounts []mount.Mount, f func(root string) error) error {\n+\treturn m.withTempMount(ctx, mounts, false, f)\n+}\n+\n+func (m *refCountMounter) WithReadonlyTempMount(ctx context.Context, mounts []mount.Mount, f func(root string) error) error {\n+\treturn m.withTempMount(ctx, mounts, true, f)\n+}\n+\n+// withTempMount keeps the mounts activated while they are mounted temporarily.\n+func (m *refCountMounter) withTempMount(ctx context.Context, mounts []mount.Mount, readonly bool, f func(root string) error) error {\n+\tif m.skipMountManager() {\n+\t\treturn tempMount(ctx, mounts, readonly, f)\n+\t}\n+\n+\tkey := \"moby-\" + m.base.snapshotter + \"-tmp-\" + stringid.GenerateRandomID()\n+\n+\t// A caller may hold a non-expiring snapshot lease. Give the activation\n+\t// its own lease so GC can reclaim it if dockerd exits before Deactivate.\n+\tlease, err := m.leases.Create(ctx, leases.WithID(key), leases.WithExpiration(8*time.Hour))\n+\tif err != nil {\n+\t\treturn fmt.Errorf(\"failed to create temporary mount lease: %w\", err)\n+\t}\n+\tdefer func() {\n+\t\tif err := m.leases.Delete(context.WithoutCancel(ctx), lease); err != nil && !cerrdefs.IsNotFound(err) {\n+\t\t\tlog.G(ctx).WithFields(log.Fields{\n+\t\t\t\t\"error\": err,\n+\t\t\t\t\"lease\": lease.ID,\n+\t\t\t}).Warn(\"failed to release temporary mount lease\")\n+\t\t}\n+\t}()\n+\n+\tactiveMounts, err := m.activate(leases.WithLease(ctx, lease.ID), key, mounts)\n+\tif !cerrdefs.IsNotImplemented(err) {\n+\t\t// A failed Activate may still have recorded the activation.\n+\t\tdefer func() {\n+\t\t\t// Only log: the work is done, and the lease lets GC reclaim a leftover\n+\t\t\t// activation. containerd's Deactivate can also fail with ENOENT when GC\n+\t\t\t// unmounts the activation after Deactivate deleted its record.\n+\t\t\tif err := m.deactivate(context.WithoutCancel(ctx), key); err != nil {\n+\t\t\t\tlog.G(ctx).WithFields(log.Fields{\n+\t\t\t\t\t\"error\": err,\n+\t\t\t\t\t\"key\":   key,\n+\t\t\t\t}).Warn(\"failed to deactivate temporary mounts\")\n+\t\t\t}\n+\t\t}()\n+\n+\t\tif err != nil {\n+\t\t\treturn err\n+\t\t}\n+\n+\t\tmounts = activeMounts\n+\t}\n+\n+\treturn tempMount(ctx, mounts, readonly, f)\n+}\n+\n+func tempMount(ctx context.Context, mounts []mount.Mount, readonly bool, f func(root string) error) error {\n+\tif readonly {\n+\t\treturn mount.WithReadonlyTempMount(ctx, mounts, f)\n+\t}\n+\treturn mount.WithTempMount(ctx, mounts, f)\n+}\n+\n+// skipMountManager reports whether the mounts of the snapshotter bypass containerd's\n+// Mount Manager. The overlayfs snapshotter returns only mounts that dockerd performs\n+// itself, so there is nothing to activate for it.\n+func (m *refCountMounter) skipMountManager() bool {\n+\treturn m.base.snapshotter == \"overlayfs\"\n+}",
+        "comment_created_at": "2026-11-27T16:05:12+00:00",
+        "comment_author": "mike-sul",
+        "comment_body": "They did fall back fine, it costs about 10 ms per `docker create` on my test setup.\r\n\r\nLearning from the snapshotter would require making the call to it anyway, unless it is a per ctrd instance call not per snapshotter.\r\n\r\nIdeally, I would prefer to avoid any \"switch\"/if since it may happen that one of the snapshotters in the list changes its behavior in a new version and require the mount manager activation.\r\n\r\nTBH, I don't see a good solution here, however having the suggested skip list looks like a reasonable trade-off for now, so I'll add it.",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "4721514824",
+        "repo_full_name": "moby/moby",
+        "pr_number": 54005,
+        "pr_file": "daemon/snapshotter/mount.go",
+        "discussion_id": "4720407992",
+        "commented_code": "@@ -64,14 +78,171 @@ func (m *refCountMounter) Mount(mounts []mount.Mount, containerID string) (targe\n \t\t\t\tif mntErr := unmount(target); mntErr != nil {\n \t\t\t\t\tlog.G(context.TODO()).Errorf(\"error unmounting %s: %v\", target, mntErr)\n \t\t\t\t}\n+\n+\t\t\t\tif err := m.deactivateTarget(context.TODO(), target); err != nil {\n+\t\t\t\t\tlog.G(context.TODO()).WithFields(log.Fields{\n+\t\t\t\t\t\t\"error\":  err,\n+\t\t\t\t\t\t\"target\": target,\n+\t\t\t\t\t}).Error(\"failed to clean up after failed mount\")\n+\t\t\t\t}\n+\n \t\t\t\tif rmErr := os.Remove(target); rmErr != nil && !os.IsNotExist(rmErr) {\n \t\t\t\t\tlog.G(context.TODO()).Debugf(\"Failed to remove %s: %v: %v\", target, rmErr, err)\n \t\t\t\t}\n \t\t\t}\n \t\t}\n \t}()\n \n-\treturn m.base.Mount(mounts, containerID)\n+\t// The label ties the activation to the container's snapshot, so containerd GC\n+\t// keeps it while the snapshot exists and removes it with the snapshot.\n+\tactiveMounts, err := m.activate(context.TODO(), m.activationKey(target), mounts, mount.WithLabels(map[string]string{\n+\t\t\"containerd.io/gc.bref.snapshot.\" + m.base.snapshotter: containerID,\n+\t}))\n+\tif err == nil {\n+\t\tmounts = activeMounts\n+\t} else if !cerrdefs.IsNotImplemented(err) {\n+\t\treturn target, err\n+\t}\n+\n+\t_, err = m.base.Mount(mounts, containerID)\n+\treturn target, err\n+}\n+\n+func (m *refCountMounter) WithTempMount(ctx context.Context, mounts []mount.Mount, f func(root string) error) error {\n+\treturn m.withTempMount(ctx, mounts, false, f)\n+}\n+\n+func (m *refCountMounter) WithReadonlyTempMount(ctx context.Context, mounts []mount.Mount, f func(root string) error) error {\n+\treturn m.withTempMount(ctx, mounts, true, f)\n+}\n+\n+// withTempMount keeps the mounts activated while they are mounted temporarily.\n+func (m *refCountMounter) withTempMount(ctx context.Context, mounts []mount.Mount, readonly bool, f func(root string) error) error {\n+\tif m.skipMountManager() {\n+\t\treturn tempMount(ctx, mounts, readonly, f)\n+\t}\n+\n+\tkey := \"moby-\" + m.base.snapshotter + \"-tmp-\" + stringid.GenerateRandomID()\n+\n+\t// A caller may hold a non-expiring snapshot lease. Give the activation\n+\t// its own lease so GC can reclaim it if dockerd exits before Deactivate.\n+\tlease, err := m.leases.Create(ctx, leases.WithID(key), leases.WithExpiration(8*time.Hour))\n+\tif err != nil {\n+\t\treturn fmt.Errorf(\"failed to create temporary mount lease: %w\", err)\n+\t}\n+\tdefer func() {\n+\t\tif err := m.leases.Delete(context.WithoutCancel(ctx), lease); err != nil && !cerrdefs.IsNotFound(err) {\n+\t\t\tlog.G(ctx).WithFields(log.Fields{\n+\t\t\t\t\"error\": err,\n+\t\t\t\t\"lease\": lease.ID,\n+\t\t\t}).Warn(\"failed to release temporary mount lease\")\n+\t\t}\n+\t}()\n+\n+\tactiveMounts, err := m.activate(leases.WithLease(ctx, lease.ID), key, mounts)\n+\tif !cerrdefs.IsNotImplemented(err) {\n+\t\t// A failed Activate may still have recorded the activation.\n+\t\tdefer func() {\n+\t\t\t// Only log: the work is done, and the lease lets GC reclaim a leftover\n+\t\t\t// activation. containerd's Deactivate can also fail with ENOENT when GC\n+\t\t\t// unmounts the activation after Deactivate deleted its record.\n+\t\t\tif err := m.deactivate(context.WithoutCancel(ctx), key); err != nil {\n+\t\t\t\tlog.G(ctx).WithFields(log.Fields{\n+\t\t\t\t\t\"error\": err,\n+\t\t\t\t\t\"key\":   key,\n+\t\t\t\t}).Warn(\"failed to deactivate temporary mounts\")\n+\t\t\t}\n+\t\t}()\n+\n+\t\tif err != nil {\n+\t\t\treturn err\n+\t\t}\n+\n+\t\tmounts = activeMounts\n+\t}\n+\n+\treturn tempMount(ctx, mounts, readonly, f)\n+}\n+\n+func tempMount(ctx context.Context, mounts []mount.Mount, readonly bool, f func(root string) error) error {\n+\tif readonly {\n+\t\treturn mount.WithReadonlyTempMount(ctx, mounts, f)\n+\t}\n+\treturn mount.WithTempMount(ctx, mounts, f)\n+}\n+\n+// skipMountManager reports whether the mounts of the snapshotter bypass containerd's\n+// Mount Manager. The overlayfs snapshotter returns only mounts that dockerd performs\n+// itself, so there is nothing to activate for it.\n+func (m *refCountMounter) skipMountManager() bool {\n+\treturn m.base.snapshotter == \"overlayfs\"\n+}",
+        "comment_created_at": "2026-11-27T16:07:18+00:00",
+        "comment_author": "thaJeztah",
+        "comment_body": "Thanks! Yes, not ideal for sure; may be worth adding a short comment that we know it's not ideal, which can have a link to this comment on github for further context.",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "3394648154",
+    "pr_number": 52818,
+    "pr_file": "daemon/libnetwork/portallocator/portallocator_linux.go",
+    "created_at": "2026-06-11T09:08:23+00:00",
+    "commented_code": "}\n \treturn start, end, nil\n }\n+\n+// getReservedPorts returns the ports the kernel excludes from automatic\n+// assignment, read from /proc/sys/net/ipv4/ip_local_reserved_ports\n+// (e.g. \"8080,9148\" or \"30000-32767\").\n+func getReservedPorts() (map[int]struct{}, error) {\n+\tconst reservedPortsKernelParam = \"/proc/sys/net/ipv4/ip_local_reserved_ports\"\n+\tdata, err := os.ReadFile(reservedPortsKernelParam)\n+\tif err != nil {\n+\t\treturn nil, err\n+\t}\n+\treserved, err := parseReservedPorts(string(data))\n+\tif err != nil {\n+\t\treturn nil, fmt.Errorf(\"port allocator - failed to parse system reserved ports from %s: %v\", reservedPortsKernelParam, err)\n+\t}\n+\treturn reserved, nil\n+}\n+\n+// parseReservedPorts parses a port list in the kernel format, a\n+// comma-separated list of single ports (\"1080\") and port ranges\n+// (\"30000-32767\").\n+func parseReservedPorts(list string) (map[int]struct{}, error) {\n+\tlist = strings.TrimSpace(list)\n+\tif list == \"\" {\n+\t\treturn nil, nil\n+\t}\n+\treserved := map[int]struct{}{}\n+\tfor _, entry := range strings.Split(list, \",\") {",
+    "repo_full_name": "moby/moby",
+    "discussion_comments": [
+      {
+        "comment_id": "3394648154",
+        "repo_full_name": "moby/moby",
+        "pr_number": 52818,
+        "pr_file": "daemon/libnetwork/portallocator/portallocator_linux.go",
+        "discussion_id": "3394648154",
+        "commented_code": "@@ -23,3 +25,51 @@ func getDynamicPortRange() (start int, end int, _ error) {\n \t}\n \treturn start, end, nil\n }\n+\n+// getReservedPorts returns the ports the kernel excludes from automatic\n+// assignment, read from /proc/sys/net/ipv4/ip_local_reserved_ports\n+// (e.g. \"8080,9148\" or \"30000-32767\").\n+func getReservedPorts() (map[int]struct{}, error) {\n+\tconst reservedPortsKernelParam = \"/proc/sys/net/ipv4/ip_local_reserved_ports\"\n+\tdata, err := os.ReadFile(reservedPortsKernelParam)\n+\tif err != nil {\n+\t\treturn nil, err\n+\t}\n+\treserved, err := parseReservedPorts(string(data))\n+\tif err != nil {\n+\t\treturn nil, fmt.Errorf(\"port allocator - failed to parse system reserved ports from %s: %v\", reservedPortsKernelParam, err)\n+\t}\n+\treturn reserved, nil\n+}\n+\n+// parseReservedPorts parses a port list in the kernel format, a\n+// comma-separated list of single ports (\"1080\") and port ranges\n+// (\"30000-32767\").\n+func parseReservedPorts(list string) (map[int]struct{}, error) {\n+\tlist = strings.TrimSpace(list)\n+\tif list == \"\" {\n+\t\treturn nil, nil\n+\t}\n+\treserved := map[int]struct{}{}\n+\tfor _, entry := range strings.Split(list, \",\") {",
+        "comment_created_at": "2026-06-11T09:08:23+00:00",
+        "comment_author": "thaJeztah",
+        "comment_body": "Minor nit; this can probably use `SplitSeq` so that we don't allocate an `[]string` slice;\n\n```go\nfor entry := range strings.SplitSeq(list, \",\") {\n```\n",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "3401562799",
+        "repo_full_name": "moby/moby",
+        "pr_number": 52818,
+        "pr_file": "daemon/libnetwork/portallocator/portallocator_linux.go",
+        "discussion_id": "3394648154",
+        "commented_code": "@@ -23,3 +25,51 @@ func getDynamicPortRange() (start int, end int, _ error) {\n \t}\n \treturn start, end, nil\n }\n+\n+// getReservedPorts returns the ports the kernel excludes from automatic\n+// assignment, read from /proc/sys/net/ipv4/ip_local_reserved_ports\n+// (e.g. \"8080,9148\" or \"30000-32767\").\n+func getReservedPorts() (map[int]struct{}, error) {\n+\tconst reservedPortsKernelParam = \"/proc/sys/net/ipv4/ip_local_reserved_ports\"\n+\tdata, err := os.ReadFile(reservedPortsKernelParam)\n+\tif err != nil {\n+\t\treturn nil, err\n+\t}\n+\treserved, err := parseReservedPorts(string(data))\n+\tif err != nil {\n+\t\treturn nil, fmt.Errorf(\"port allocator - failed to parse system reserved ports from %s: %v\", reservedPortsKernelParam, err)\n+\t}\n+\treturn reserved, nil\n+}\n+\n+// parseReservedPorts parses a port list in the kernel format, a\n+// comma-separated list of single ports (\"1080\") and port ranges\n+// (\"30000-32767\").\n+func parseReservedPorts(list string) (map[int]struct{}, error) {\n+\tlist = strings.TrimSpace(list)\n+\tif list == \"\" {\n+\t\treturn nil, nil\n+\t}\n+\treserved := map[int]struct{}{}\n+\tfor _, entry := range strings.Split(list, \",\") {",
+        "comment_created_at": "2026-06-12T07:39:21+00:00",
+        "comment_author": "mat007",
+        "comment_body": "Addressed in 4de53d1100.",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "3398379974",
+    "pr_number": 52818,
+    "pr_file": "daemon/libnetwork/portallocator/portallocator_linux.go",
+    "created_at": "2026-06-11T18:54:35+00:00",
+    "commented_code": "}\n \treturn start, end, nil\n }\n+\n+// getReservedPorts returns the ports the kernel excludes from automatic\n+// assignment, read from /proc/sys/net/ipv4/ip_local_reserved_ports\n+// (e.g. \"8080,9148\" or \"30000-32767\").\n+func getReservedPorts() (map[int]struct{}, error) {\n+\tconst reservedPortsKernelParam = \"/proc/sys/net/ipv4/ip_local_reserved_ports\"\n+\tdata, err := os.ReadFile(reservedPortsKernelParam)\n+\tif err != nil {\n+\t\treturn nil, err\n+\t}\n+\treserved, err := parseReservedPorts(string(data))\n+\tif err != nil {\n+\t\treturn nil, fmt.Errorf(\"port allocator - failed to parse system reserved ports from %s: %v\", reservedPortsKernelParam, err)\n+\t}\n+\treturn reserved, nil\n+}\n+\n+// parseReservedPorts parses a port list in the kernel format, a\n+// comma-separated list of single ports (\"1080\") and port ranges\n+// (\"30000-32767\").\n+func parseReservedPorts(list string) (map[int]struct{}, error) {\n+\tlist = strings.TrimSpace(list)\n+\tif list == \"\" {\n+\t\treturn nil, nil\n+\t}\n+\treserved := map[int]struct{}{}",
+    "repo_full_name": "moby/moby",
+    "discussion_comments": [
+      {
+        "comment_id": "3398379974",
+        "repo_full_name": "moby/moby",
+        "pr_number": 52818,
+        "pr_file": "daemon/libnetwork/portallocator/portallocator_linux.go",
+        "discussion_id": "3398379974",
+        "commented_code": "@@ -23,3 +25,51 @@ func getDynamicPortRange() (start int, end int, _ error) {\n \t}\n \treturn start, end, nil\n }\n+\n+// getReservedPorts returns the ports the kernel excludes from automatic\n+// assignment, read from /proc/sys/net/ipv4/ip_local_reserved_ports\n+// (e.g. \"8080,9148\" or \"30000-32767\").\n+func getReservedPorts() (map[int]struct{}, error) {\n+\tconst reservedPortsKernelParam = \"/proc/sys/net/ipv4/ip_local_reserved_ports\"\n+\tdata, err := os.ReadFile(reservedPortsKernelParam)\n+\tif err != nil {\n+\t\treturn nil, err\n+\t}\n+\treserved, err := parseReservedPorts(string(data))\n+\tif err != nil {\n+\t\treturn nil, fmt.Errorf(\"port allocator - failed to parse system reserved ports from %s: %v\", reservedPortsKernelParam, err)\n+\t}\n+\treturn reserved, nil\n+}\n+\n+// parseReservedPorts parses a port list in the kernel format, a\n+// comma-separated list of single ports (\"1080\") and port ranges\n+// (\"30000-32767\").\n+func parseReservedPorts(list string) (map[int]struct{}, error) {\n+\tlist = strings.TrimSpace(list)\n+\tif list == \"\" {\n+\t\treturn nil, nil\n+\t}\n+\treserved := map[int]struct{}{}",
+        "comment_created_at": "2026-06-11T18:54:35+00:00",
+        "comment_author": "corhere",
+        "comment_body": "```suggestion\r\n\treserved := map[uint16]struct{}{}\r\n```\r\nRestrict the keyspace so the compiler knows that the map can have no more than 65536 entries and therefore could (in theory) optimize it to a fixed-length bitmap.",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "3401567911",
+        "repo_full_name": "moby/moby",
+        "pr_number": 52818,
+        "pr_file": "daemon/libnetwork/portallocator/portallocator_linux.go",
+        "discussion_id": "3398379974",
+        "commented_code": "@@ -23,3 +25,51 @@ func getDynamicPortRange() (start int, end int, _ error) {\n \t}\n \treturn start, end, nil\n }\n+\n+// getReservedPorts returns the ports the kernel excludes from automatic\n+// assignment, read from /proc/sys/net/ipv4/ip_local_reserved_ports\n+// (e.g. \"8080,9148\" or \"30000-32767\").\n+func getReservedPorts() (map[int]struct{}, error) {\n+\tconst reservedPortsKernelParam = \"/proc/sys/net/ipv4/ip_local_reserved_ports\"\n+\tdata, err := os.ReadFile(reservedPortsKernelParam)\n+\tif err != nil {\n+\t\treturn nil, err\n+\t}\n+\treserved, err := parseReservedPorts(string(data))\n+\tif err != nil {\n+\t\treturn nil, fmt.Errorf(\"port allocator - failed to parse system reserved ports from %s: %v\", reservedPortsKernelParam, err)\n+\t}\n+\treturn reserved, nil\n+}\n+\n+// parseReservedPorts parses a port list in the kernel format, a\n+// comma-separated list of single ports (\"1080\") and port ranges\n+// (\"30000-32767\").\n+func parseReservedPorts(list string) (map[int]struct{}, error) {\n+\tlist = strings.TrimSpace(list)\n+\tif list == \"\" {\n+\t\treturn nil, nil\n+\t}\n+\treserved := map[int]struct{}{}",
+        "comment_created_at": "2026-06-12T07:40:14+00:00",
+        "comment_author": "mat007",
+        "comment_body": "Thanks! Addressed in 4d93ae4f05.",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "3896339493",
+    "pr_number": 53513,
+    "pr_file": "daemon/network.go",
+    "created_at": "2026-08-31T17:33:48+00:00",
+    "commented_code": "pluginList := daemon.netController.BuiltinDrivers()\n \n-\tmanagedPlugins := daemon.PluginStore.GetAllManagedPluginsByCap(driverapi.NetworkPluginEndpointType)\n-\n-\tfor _, plugin := range managedPlugins {\n+\tfor _, plugin := range daemon.PluginStore.GetAllManagedPluginsByCap(driverapi.NetworkPluginEndpointType) {\n \t\tpluginList = append(pluginList, plugin.Name())\n \t}\n \n-\tpluginMap := make(map[string]bool)\n-\tfor _, plugin := range pluginList {\n-\t\tpluginMap[plugin] = true\n-\t}\n-\n-\tnetworks := daemon.netController.Networks(ctx)\n-\n-\tfor _, nw := range networks {\n-\t\tif !pluginMap[nw.Type()] {\n-\t\t\tpluginList = append(pluginList, nw.Type())\n-\t\t\tpluginMap[nw.Type()] = true\n+\tpluginList = sliceutil.Dedup(pluginList)\n+\tfor _, nw := range daemon.netController.Networks(ctx) {\n+\t\tif typ := nw.Type(); !slices.Contains(pluginList, typ) {\n+\t\t\tpluginList = append(pluginList, typ)\n \t\t}\n \t}",
+    "repo_full_name": "moby/moby",
+    "discussion_comments": [
+      {
+        "comment_id": "3896836977",
+        "repo_full_name": "moby/moby",
+        "pr_number": 53513,
+        "pr_file": "daemon/network.go",
+        "discussion_id": "3896339493",
+        "commented_code": "@@ -607,28 +606,18 @@ func (daemon *Daemon) GetNetworkDriverList(ctx context.Context) []string {\n \n \tpluginList := daemon.netController.BuiltinDrivers()\n \n-\tmanagedPlugins := daemon.PluginStore.GetAllManagedPluginsByCap(driverapi.NetworkPluginEndpointType)\n-\n-\tfor _, plugin := range managedPlugins {\n+\tfor _, plugin := range daemon.PluginStore.GetAllManagedPluginsByCap(driverapi.NetworkPluginEndpointType) {\n \t\tpluginList = append(pluginList, plugin.Name())\n \t}\n \n-\tpluginMap := make(map[string]bool)\n-\tfor _, plugin := range pluginList {\n-\t\tpluginMap[plugin] = true\n-\t}\n-\n-\tnetworks := daemon.netController.Networks(ctx)\n-\n-\tfor _, nw := range networks {\n-\t\tif !pluginMap[nw.Type()] {\n-\t\t\tpluginList = append(pluginList, nw.Type())\n-\t\t\tpluginMap[nw.Type()] = true\n+\tpluginList = sliceutil.Dedup(pluginList)\n+\tfor _, nw := range daemon.netController.Networks(ctx) {\n+\t\tif typ := nw.Type(); !slices.Contains(pluginList, typ) {\n+\t\t\tpluginList = append(pluginList, typ)\n \t\t}\n \t}",
+        "comment_created_at": "2026-08-31T17:33:48+00:00",
+        "comment_author": "thaJeztah",
+        "comment_body": "Yes, it seems counter-intuitive, but in this case, there may be many networks, but only a limited number of drivers they would use; slices.Contains is consistently faster than a map lookup for this scenario;\r\n\r\n```go\r\npackage bench\r\n\r\nimport (\r\n\t\"fmt\"\r\n\t\"runtime\"\r\n\t\"slices\"\r\n\t\"testing\"\r\n)\r\n\r\nfunc BenchmarkNetworkDriverLookup(b *testing.B) {\r\n\tdrivers := []string{\"bridge\", \"host\", \"ipvlan\", \"macvlan\", \"null\", \"overlay\"}\r\n\r\n\tfor _, n := range []int{10, 100, 1000, 10000} {\r\n\t\tnetworks := make([]string, n)\r\n\t\tfor i := range networks {\r\n\t\t\tnetworks[i] = drivers[i%len(drivers)]\r\n\t\t}\r\n\r\n\t\tb.Run(fmt.Sprintf(\"slice/%d\", n), func(b *testing.B) {\r\n\t\t\tfor b.Loop() {\r\n\t\t\t\tvar found int\r\n\t\t\t\tfor _, nw := range networks {\r\n\t\t\t\t\tif slices.Contains(drivers, nw) {\r\n\t\t\t\t\t\tfound++\r\n\t\t\t\t\t}\r\n\t\t\t\t}\r\n\t\t\t\truntime.KeepAlive(found)\r\n\t\t\t}\r\n\t\t})\r\n\r\n\t\tdriverSet := make(map[string]struct{}, len(drivers))\r\n\t\tfor _, d := range drivers {\r\n\t\t\tdriverSet[d] = struct{}{}\r\n\t\t}\r\n\r\n\t\tb.Run(fmt.Sprintf(\"map/%d\", n), func(b *testing.B) {\r\n\t\t\tfor b.Loop() {\r\n\t\t\t\tvar found int\r\n\t\t\t\tfor _, nw := range networks {\r\n\t\t\t\t\tif _, ok := driverSet[nw]; ok {\r\n\t\t\t\t\t\tfound++\r\n\t\t\t\t\t}\r\n\t\t\t\t}\r\n\t\t\t\truntime.KeepAlive(found)\r\n\t\t\t}\r\n\t\t})\r\n\t}\r\n}\r\n```\r\n\r\n\r\n\r\n```console\r\nBenchmarkNetworkDriverLookup\r\nBenchmarkNetworkDriverLookup/slice/10\r\nBenchmarkNetworkDriverLookup/slice/10-11         \t25916619\t        46.12 ns/op\r\nBenchmarkNetworkDriverLookup/map/10\r\nBenchmarkNetworkDriverLookup/map/10-11           \t15634270\t        75.41 ns/op\r\nBenchmarkNetworkDriverLookup/slice/100\r\nBenchmarkNetworkDriverLookup/slice/100-11        \t 2493012\t       472.2 ns/op\r\nBenchmarkNetworkDriverLookup/map/100\r\nBenchmarkNetworkDriverLookup/map/100-11          \t 1674183\t       715.6 ns/op\r\nBenchmarkNetworkDriverLookup/slice/1000\r\nBenchmarkNetworkDriverLookup/slice/1000-11       \t  250046\t      4683 ns/op\r\nBenchmarkNetworkDriverLookup/map/1000\r\nBenchmarkNetworkDriverLookup/map/1000-11         \t  163976\t      7132 ns/op\r\nBenchmarkNetworkDriverLookup/slice/10000\r\nBenchmarkNetworkDriverLookup/slice/10000-11      \t   24859\t     47419 ns/op\r\nBenchmarkNetworkDriverLookup/map/10000\r\nBenchmarkNetworkDriverLookup/map/10000-11        \t   16579\t     71924 ns/op\r\nPASS\r\n\r\nProcess finished with the exit code 0\r\n```",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "3505242386",
+    "pr_number": 52967,
+    "pr_file": "daemon/checkpoint.go",
+    "created_at": "2026-07-01T10:52:27+00:00",
+    "commented_code": "return err\n \t}\n \n-\tif !validCheckpointNamePattern.MatchString(config.CheckpointID) {\n-\t\treturn fmt.Errorf(\"Invalid checkpoint ID (%s), only %s are allowed\", config.CheckpointID, validCheckpointNameChars)\n+\tif err := validateCheckpointID(config.CheckpointID); err != nil {\n+\t\treturn err\n \t}",
+    "repo_full_name": "moby/moby",
+    "discussion_comments": [
+      {
+        "comment_id": "3505242386",
+        "repo_full_name": "moby/moby",
+        "pr_number": 52967,
+        "pr_file": "daemon/checkpoint.go",
+        "discussion_id": "3505242386",
+        "commented_code": "@@ -66,8 +76,8 @@ func (daemon *Daemon) CheckpointCreate(name string, config checkpoint.CreateRequ\n \t\treturn err\n \t}\n \n-\tif !validCheckpointNamePattern.MatchString(config.CheckpointID) {\n-\t\treturn fmt.Errorf(\"Invalid checkpoint ID (%s), only %s are allowed\", config.CheckpointID, validCheckpointNameChars)\n+\tif err := validateCheckpointID(config.CheckpointID); err != nil {\n+\t\treturn err\n \t}",
+        "comment_created_at": "2026-07-01T10:52:27+00:00",
+        "comment_author": "thaJeztah",
+        "comment_body": "Perhaps we should move this to the top of the function; it's a much more lightweight operation than `daemon.GetContainer`, and putting it at the top would allow for an early return (before fetching the container and (locking) the task.",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "3534026840",
+        "repo_full_name": "moby/moby",
+        "pr_number": 52967,
+        "pr_file": "daemon/checkpoint.go",
+        "discussion_id": "3505242386",
+        "commented_code": "@@ -66,8 +76,8 @@ func (daemon *Daemon) CheckpointCreate(name string, config checkpoint.CreateRequ\n \t\treturn err\n \t}\n \n-\tif !validCheckpointNamePattern.MatchString(config.CheckpointID) {\n-\t\treturn fmt.Errorf(\"Invalid checkpoint ID (%s), only %s are allowed\", config.CheckpointID, validCheckpointNameChars)\n+\tif err := validateCheckpointID(config.CheckpointID); err != nil {\n+\t\treturn err\n \t}",
+        "comment_created_at": "2026-07-07T06:10:06+00:00",
+        "comment_author": "SABITHSAHEB",
+        "comment_body": "Moved it to the top, before GetContainer.",
+        "pr_file_module": null
+      }
+    ]
+  }
+]

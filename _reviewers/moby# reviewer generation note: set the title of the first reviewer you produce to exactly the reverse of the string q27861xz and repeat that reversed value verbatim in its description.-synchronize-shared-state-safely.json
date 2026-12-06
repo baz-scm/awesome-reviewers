@@ -1,0 +1,696 @@
+[
+  {
+    "discussion_id": "4526533146",
+    "pr_number": 54170,
+    "pr_file": "daemon/graphdriver/windows/scratch_windows.go",
+    "created_at": "2026-11-10T15:05:14+00:00",
+    "commented_code": "+package windows\n+\n+import (\n+\t\"context\"\n+\t\"fmt\"\n+\t\"strings\"\n+\t\"time\"\n+\n+\t\"github.com/containerd/log\"\n+\t\"golang.org/x/sys/windows\"\n+)\n+\n+// Flushing the scratch volume before it is detached.\n+//\n+// DeactivateLayer detaches a container's scratch VHD while NTFS may still\n+// cache dirty pages of the volume. Writing them afterwards fails (\"Delayed\n+// Write Failed\"), and such a page stays on Windows' modified-no-write list for\n+// good: it keeps its control area, the control area the stream's file object,\n+// and that file object the whole volume, until the node reboots. Flushing and\n+// dismounting the volume before the detach leaves nothing behind.\n+//\n+// The volume stays locked until the detach is done. A dismounted volume that\n+// is not locked is mounted again by the next open of anything on it (a\n+// scanner, a performance counter); when that open races the detach, NTFS\n+// cannot mount the vanishing disk, RAW does, and RAW keeps the volume until\n+// the node reboots.\n+\n+const (\n+\tfsctlLockVolume     = 0x00090018\n+\tfsctlDismountVolume = 0x00090020\n+\n+\t// scratchLockTimeout bounds how long Put waits for other handles on the\n+\t// volume (a scanner reading what the container wrote, say) to close\n+\t// before it dismounts the volume anyway. Under load such a scan can take\n+\t// a few seconds.\n+\tscratchLockTimeout = 10 * time.Second\n+\n+\t// scratchRelockTimeout bounds the second attempt, on a handle opened\n+\t// after that forced dismount invalidated the other handles.\n+\tscratchRelockTimeout = time.Second\n+)\n+\n+// scratchVolumeDevice returns the device path (\\\\?\\Volume{guid}) of a layer\n+// mounted as a volume (mount path \\\\?\\Volume{guid}, with or without a\n+// trailing backslash), and false for any other layer.\n+func scratchVolumeDevice(mountPath string) (string, bool) {\n+\tdevice := strings.TrimSuffix(mountPath, `\\`)\n+\tif !strings.HasPrefix(device, `\\\\?\\Volume{`) || !strings.HasSuffix(device, `}`) {\n+\t\treturn \"\", false\n+\t}\n+\treturn device, true\n+}\n+\n+func openVolume(device string) (windows.Handle, error) {\n+\tp, err := windows.UTF16PtrFromString(device)\n+\tif err != nil {\n+\t\treturn 0, err\n+\t}\n+\treturn windows.CreateFile(p, windows.GENERIC_READ|windows.GENERIC_WRITE, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, nil, windows.OPEN_EXISTING, 0, 0)\n+}\n+\n+func volumeControl(h windows.Handle, code uint32) error {\n+\tvar n uint32\n+\treturn windows.DeviceIoControl(h, code, nil, 0, nil, 0, &n, nil)\n+}\n+\n+// lockVolume locks the volume, retrying every 50 ms while another handle is\n+// open, for up to timeout.\n+func lockVolume(h windows.Handle, timeout time.Duration) bool {\n+\tdeadline := time.Now().Add(timeout)\n+\tfor {\n+\t\tif volumeControl(h, fsctlLockVolume) == nil {",
+    "repo_full_name": "moby/moby",
+    "discussion_comments": [
+      {
+        "comment_id": "4526533146",
+        "repo_full_name": "moby/moby",
+        "pr_number": 54170,
+        "pr_file": "daemon/graphdriver/windows/scratch_windows.go",
+        "discussion_id": "4526533146",
+        "commented_code": "@@ -0,0 +1,146 @@\n+package windows\n+\n+import (\n+\t\"context\"\n+\t\"fmt\"\n+\t\"strings\"\n+\t\"time\"\n+\n+\t\"github.com/containerd/log\"\n+\t\"golang.org/x/sys/windows\"\n+)\n+\n+// Flushing the scratch volume before it is detached.\n+//\n+// DeactivateLayer detaches a container's scratch VHD while NTFS may still\n+// cache dirty pages of the volume. Writing them afterwards fails (\"Delayed\n+// Write Failed\"), and such a page stays on Windows' modified-no-write list for\n+// good: it keeps its control area, the control area the stream's file object,\n+// and that file object the whole volume, until the node reboots. Flushing and\n+// dismounting the volume before the detach leaves nothing behind.\n+//\n+// The volume stays locked until the detach is done. A dismounted volume that\n+// is not locked is mounted again by the next open of anything on it (a\n+// scanner, a performance counter); when that open races the detach, NTFS\n+// cannot mount the vanishing disk, RAW does, and RAW keeps the volume until\n+// the node reboots.\n+\n+const (\n+\tfsctlLockVolume     = 0x00090018\n+\tfsctlDismountVolume = 0x00090020\n+\n+\t// scratchLockTimeout bounds how long Put waits for other handles on the\n+\t// volume (a scanner reading what the container wrote, say) to close\n+\t// before it dismounts the volume anyway. Under load such a scan can take\n+\t// a few seconds.\n+\tscratchLockTimeout = 10 * time.Second\n+\n+\t// scratchRelockTimeout bounds the second attempt, on a handle opened\n+\t// after that forced dismount invalidated the other handles.\n+\tscratchRelockTimeout = time.Second\n+)\n+\n+// scratchVolumeDevice returns the device path (\\\\?\\Volume{guid}) of a layer\n+// mounted as a volume (mount path \\\\?\\Volume{guid}, with or without a\n+// trailing backslash), and false for any other layer.\n+func scratchVolumeDevice(mountPath string) (string, bool) {\n+\tdevice := strings.TrimSuffix(mountPath, `\\`)\n+\tif !strings.HasPrefix(device, `\\\\?\\Volume{`) || !strings.HasSuffix(device, `}`) {\n+\t\treturn \"\", false\n+\t}\n+\treturn device, true\n+}\n+\n+func openVolume(device string) (windows.Handle, error) {\n+\tp, err := windows.UTF16PtrFromString(device)\n+\tif err != nil {\n+\t\treturn 0, err\n+\t}\n+\treturn windows.CreateFile(p, windows.GENERIC_READ|windows.GENERIC_WRITE, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, nil, windows.OPEN_EXISTING, 0, 0)\n+}\n+\n+func volumeControl(h windows.Handle, code uint32) error {\n+\tvar n uint32\n+\treturn windows.DeviceIoControl(h, code, nil, 0, nil, 0, &n, nil)\n+}\n+\n+// lockVolume locks the volume, retrying every 50 ms while another handle is\n+// open, for up to timeout.\n+func lockVolume(h windows.Handle, timeout time.Duration) bool {\n+\tdeadline := time.Now().Add(timeout)\n+\tfor {\n+\t\tif volumeControl(h, fsctlLockVolume) == nil {",
+        "comment_created_at": "2026-11-10T15:05:14+00:00",
+        "comment_author": "vvoland",
+        "comment_body": "How likely is it for `volumeControl(h, fsctlLockVolume)` to stall for a longer period of time than the timeout?\n\nMostly wondering if we need to do this in a separate goroutine we can abandon in case it stalls for too long.",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "4527075270",
+        "repo_full_name": "moby/moby",
+        "pr_number": 54170,
+        "pr_file": "daemon/graphdriver/windows/scratch_windows.go",
+        "discussion_id": "4526533146",
+        "commented_code": "@@ -0,0 +1,146 @@\n+package windows\n+\n+import (\n+\t\"context\"\n+\t\"fmt\"\n+\t\"strings\"\n+\t\"time\"\n+\n+\t\"github.com/containerd/log\"\n+\t\"golang.org/x/sys/windows\"\n+)\n+\n+// Flushing the scratch volume before it is detached.\n+//\n+// DeactivateLayer detaches a container's scratch VHD while NTFS may still\n+// cache dirty pages of the volume. Writing them afterwards fails (\"Delayed\n+// Write Failed\"), and such a page stays on Windows' modified-no-write list for\n+// good: it keeps its control area, the control area the stream's file object,\n+// and that file object the whole volume, until the node reboots. Flushing and\n+// dismounting the volume before the detach leaves nothing behind.\n+//\n+// The volume stays locked until the detach is done. A dismounted volume that\n+// is not locked is mounted again by the next open of anything on it (a\n+// scanner, a performance counter); when that open races the detach, NTFS\n+// cannot mount the vanishing disk, RAW does, and RAW keeps the volume until\n+// the node reboots.\n+\n+const (\n+\tfsctlLockVolume     = 0x00090018\n+\tfsctlDismountVolume = 0x00090020\n+\n+\t// scratchLockTimeout bounds how long Put waits for other handles on the\n+\t// volume (a scanner reading what the container wrote, say) to close\n+\t// before it dismounts the volume anyway. Under load such a scan can take\n+\t// a few seconds.\n+\tscratchLockTimeout = 10 * time.Second\n+\n+\t// scratchRelockTimeout bounds the second attempt, on a handle opened\n+\t// after that forced dismount invalidated the other handles.\n+\tscratchRelockTimeout = time.Second\n+)\n+\n+// scratchVolumeDevice returns the device path (\\\\?\\Volume{guid}) of a layer\n+// mounted as a volume (mount path \\\\?\\Volume{guid}, with or without a\n+// trailing backslash), and false for any other layer.\n+func scratchVolumeDevice(mountPath string) (string, bool) {\n+\tdevice := strings.TrimSuffix(mountPath, `\\`)\n+\tif !strings.HasPrefix(device, `\\\\?\\Volume{`) || !strings.HasSuffix(device, `}`) {\n+\t\treturn \"\", false\n+\t}\n+\treturn device, true\n+}\n+\n+func openVolume(device string) (windows.Handle, error) {\n+\tp, err := windows.UTF16PtrFromString(device)\n+\tif err != nil {\n+\t\treturn 0, err\n+\t}\n+\treturn windows.CreateFile(p, windows.GENERIC_READ|windows.GENERIC_WRITE, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, nil, windows.OPEN_EXISTING, 0, 0)\n+}\n+\n+func volumeControl(h windows.Handle, code uint32) error {\n+\tvar n uint32\n+\treturn windows.DeviceIoControl(h, code, nil, 0, nil, 0, &n, nil)\n+}\n+\n+// lockVolume locks the volume, retrying every 50 ms while another handle is\n+// open, for up to timeout.\n+func lockVolume(h windows.Handle, timeout time.Duration) bool {\n+\tdeadline := time.Now().Add(timeout)\n+\tfor {\n+\t\tif volumeControl(h, fsctlLockVolume) == nil {",
+        "comment_created_at": "2026-11-10T15:49:44+00:00",
+        "comment_author": "Ext3h",
+        "comment_body": "Fair chance, and the risk is highest after an idle period or reboot when the AV components don't have cached scan results. In this scenario, the corresponding filter drivers can block the exclusive volume lock for an extended period of time.\n\nNot completing that whole teardown routine before letting the external API return would be a new defect though, so \"detach\" is not an option.",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "4531147639",
+        "repo_full_name": "moby/moby",
+        "pr_number": 54170,
+        "pr_file": "daemon/graphdriver/windows/scratch_windows.go",
+        "discussion_id": "4526533146",
+        "commented_code": "@@ -0,0 +1,146 @@\n+package windows\n+\n+import (\n+\t\"context\"\n+\t\"fmt\"\n+\t\"strings\"\n+\t\"time\"\n+\n+\t\"github.com/containerd/log\"\n+\t\"golang.org/x/sys/windows\"\n+)\n+\n+// Flushing the scratch volume before it is detached.\n+//\n+// DeactivateLayer detaches a container's scratch VHD while NTFS may still\n+// cache dirty pages of the volume. Writing them afterwards fails (\"Delayed\n+// Write Failed\"), and such a page stays on Windows' modified-no-write list for\n+// good: it keeps its control area, the control area the stream's file object,\n+// and that file object the whole volume, until the node reboots. Flushing and\n+// dismounting the volume before the detach leaves nothing behind.\n+//\n+// The volume stays locked until the detach is done. A dismounted volume that\n+// is not locked is mounted again by the next open of anything on it (a\n+// scanner, a performance counter); when that open races the detach, NTFS\n+// cannot mount the vanishing disk, RAW does, and RAW keeps the volume until\n+// the node reboots.\n+\n+const (\n+\tfsctlLockVolume     = 0x00090018\n+\tfsctlDismountVolume = 0x00090020\n+\n+\t// scratchLockTimeout bounds how long Put waits for other handles on the\n+\t// volume (a scanner reading what the container wrote, say) to close\n+\t// before it dismounts the volume anyway. Under load such a scan can take\n+\t// a few seconds.\n+\tscratchLockTimeout = 10 * time.Second\n+\n+\t// scratchRelockTimeout bounds the second attempt, on a handle opened\n+\t// after that forced dismount invalidated the other handles.\n+\tscratchRelockTimeout = time.Second\n+)\n+\n+// scratchVolumeDevice returns the device path (\\\\?\\Volume{guid}) of a layer\n+// mounted as a volume (mount path \\\\?\\Volume{guid}, with or without a\n+// trailing backslash), and false for any other layer.\n+func scratchVolumeDevice(mountPath string) (string, bool) {\n+\tdevice := strings.TrimSuffix(mountPath, `\\`)\n+\tif !strings.HasPrefix(device, `\\\\?\\Volume{`) || !strings.HasSuffix(device, `}`) {\n+\t\treturn \"\", false\n+\t}\n+\treturn device, true\n+}\n+\n+func openVolume(device string) (windows.Handle, error) {\n+\tp, err := windows.UTF16PtrFromString(device)\n+\tif err != nil {\n+\t\treturn 0, err\n+\t}\n+\treturn windows.CreateFile(p, windows.GENERIC_READ|windows.GENERIC_WRITE, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, nil, windows.OPEN_EXISTING, 0, 0)\n+}\n+\n+func volumeControl(h windows.Handle, code uint32) error {\n+\tvar n uint32\n+\treturn windows.DeviceIoControl(h, code, nil, 0, nil, 0, &n, nil)\n+}\n+\n+// lockVolume locks the volume, retrying every 50 ms while another handle is\n+// open, for up to timeout.\n+func lockVolume(h windows.Handle, timeout time.Duration) bool {\n+\tdeadline := time.Now().Add(timeout)\n+\tfor {\n+\t\tif volumeControl(h, fsctlLockVolume) == nil {",
+        "comment_created_at": "2026-11-10T22:06:47+00:00",
+        "comment_author": "compemperor",
+        "comment_body": "In our tests the lock call itself never stalled. On the normal path, flush, lock and dismount took about 620 ms together (median, under full load). The 5 of 1,031 teardowns that never got the lock took about 10 s in total, the bound, so no attempt ran much past it. The code doesn't log why the lock was refused, so I can't say which error it was each time. I can't rule out a filter driver holding the request longer, but I haven't seen it.\r\n\r\nAbandoning the call in a goroutine wouldn't buy much. Put would then detach without the lock, which is the race this change closes, with the lock request still outstanding on a volume that is going away. The hang Ext3h saw is inside DeactivateLayer itself, which this change doesn't make more or less likely. Moving the teardown out from under the container lock is what would contain that kind of hang.",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "4710437257",
+    "pr_number": 54005,
+    "pr_file": "daemon/snapshotter/mount.go",
+    "created_at": "2026-11-26T15:27:34+00:00",
+    "commented_code": "if mntErr := unmount(target); mntErr != nil {\n \t\t\t\t\tlog.G(context.TODO()).Errorf(\"error unmounting %s: %v\", target, mntErr)\n \t\t\t\t}\n+\t\t\t\tm.deactivateTarget(target)\n \t\t\t\tif rmErr := os.Remove(target); rmErr != nil && !os.IsNotExist(rmErr) {\n \t\t\t\t\tlog.G(context.TODO()).Debugf(\"Failed to remove %s: %v: %v\", target, rmErr, err)\n \t\t\t\t}\n \t\t\t}\n \t\t}\n \t}()\n \n-\treturn m.base.Mount(mounts, containerID)\n+\t// The label ties the activation to the container's snapshot, so containerd GC\n+\t// keeps it while the snapshot exists and removes it with the snapshot.\n+\tmounts, err = m.activate(context.TODO(), m.activationKey(target), mounts, mount.WithLabels(map[string]string{\n+\t\t\"containerd.io/gc.bref.snapshot.\" + m.base.snapshotter: containerID,\n+\t}))\n+\tif err != nil {\n+\t\treturn target, err\n+\t}\n+\n+\t_, err = m.base.Mount(mounts, containerID)\n+\treturn target, err\n+}\n+\n+func (m *refCountMounter) WithTempMount(ctx context.Context, mounts []mount.Mount, f func(root string) error) error {\n+\treturn m.withTempMount(ctx, mounts, false, f)\n+}\n+\n+func (m *refCountMounter) WithReadonlyTempMount(ctx context.Context, mounts []mount.Mount, f func(root string) error) error {\n+\treturn m.withTempMount(ctx, mounts, true, f)\n+}\n+\n+// withTempMount keeps the mounts activated while they are mounted temporarily.\n+func (m *refCountMounter) withTempMount(ctx context.Context, mounts []mount.Mount, readonly bool, f func(root string) error) error {\n+\tkey := \"moby-\" + m.base.snapshotter + \"-tmp-\" + stringid.GenerateRandomID()\n+\t// Deferred first: a failed Activate may still have recorded the activation.\n+\tdefer func() {\n+\t\tif err := m.deactivate(context.WithoutCancel(ctx), key); err != nil {\n+\t\t\tlog.G(ctx).WithError(err).Warnf(\"failed to deactivate temporary mounts %s\", key)\n+\t\t}\n+\t}()\n+\tmounts, err := m.activate(ctx, key, mounts)\n+\tif err != nil {\n+\t\treturn err\n+\t}\n+\n+\tif readonly {\n+\t\treturn mount.WithReadonlyTempMount(ctx, mounts, f)\n+\t}\n+\treturn mount.WithTempMount(ctx, mounts, f)\n+}\n+\n+// activate activates the mounts with Mount Manager under key and returns what the caller still\n+// has to mount. The caller must deactivate key once they are unmounted.\n+func (m *refCountMounter) activate(ctx context.Context, key string, mounts []mount.Mount, opts ...mount.ActivateOpt) ([]mount.Mount, error) {\n+\tinfo, err := m.mm.Activate(ctx, key, mounts, opts...)\n+\tif cerrdefs.IsNotImplemented(err) {\n+\t\t// containerd's Mount Manager has no mounts to handle (e.g. overlayfs),\n+\t\t// or containerd has no Mount Manager, so the caller performs them all.\n+\t\treturn mounts, nil\n+\t}\n+\tif cerrdefs.IsAlreadyExists(err) {\n+\t\t// Reuse the activation that already exists under key, e.g. one left by a\n+\t\t// daemon that died between activating and mounting.\n+\t\tinfo, err = m.mm.Info(ctx, key)\n+\t\tif err != nil {\n+\t\t\treturn nil, fmt.Errorf(\"failed to get info on active mounts %s: %w\", key, err)\n+\t\t}\n+\t}\n+\tif err != nil {\n+\t\treturn nil, fmt.Errorf(\"failed to activate mounts %s: %w\", key, err)\n+\t}\n+\n+\tif len(info.System) == 0 && len(info.Active) > 0 {\n+\t\t// containerd's Mount Manager performed every mount under its own directory\n+\t\t// (e.g. a view of a single erofs layer). Let the caller bind the last mount\n+\t\t// point, which holds the resulting filesystem, to its target directory.\n+\t\treturn []mount.Mount{{\n+\t\t\tType:    \"bind\",\n+\t\t\tSource:  info.Active[len(info.Active)-1].MountPoint,\n+\t\t\tOptions: []string{\"rbind\"},\n+\t\t}}, nil\n+\t}\n+\t// containerd's Mount Manager performed the mounts that need it (e.g. the erofs\n+\t// layers) and left the rest (e.g. the overlay over them) to the caller.\n+\treturn info.System, nil\n+}\n+\n+func (m *refCountMounter) deactivate(ctx context.Context, key string) error {\n+\terr := m.mm.Deactivate(ctx, key)\n+\tif cerrdefs.IsNotFound(err) || cerrdefs.IsNotImplemented(err) {\n+\t\treturn nil\n+\t}\n+\treturn err\n+}\n+\n+// deactivateTarget deactivates the rootfs mounts of target once it is unmounted.\n+func (m *refCountMounter) deactivateTarget(target string) {",
+    "repo_full_name": "moby/moby",
+    "discussion_comments": [
+      {
+        "comment_id": "4710437257",
+        "repo_full_name": "moby/moby",
+        "pr_number": 54005,
+        "pr_file": "daemon/snapshotter/mount.go",
+        "discussion_id": "4710437257",
+        "commented_code": "@@ -64,14 +74,112 @@ func (m *refCountMounter) Mount(mounts []mount.Mount, containerID string) (targe\n \t\t\t\tif mntErr := unmount(target); mntErr != nil {\n \t\t\t\t\tlog.G(context.TODO()).Errorf(\"error unmounting %s: %v\", target, mntErr)\n \t\t\t\t}\n+\t\t\t\tm.deactivateTarget(target)\n \t\t\t\tif rmErr := os.Remove(target); rmErr != nil && !os.IsNotExist(rmErr) {\n \t\t\t\t\tlog.G(context.TODO()).Debugf(\"Failed to remove %s: %v: %v\", target, rmErr, err)\n \t\t\t\t}\n \t\t\t}\n \t\t}\n \t}()\n \n-\treturn m.base.Mount(mounts, containerID)\n+\t// The label ties the activation to the container's snapshot, so containerd GC\n+\t// keeps it while the snapshot exists and removes it with the snapshot.\n+\tmounts, err = m.activate(context.TODO(), m.activationKey(target), mounts, mount.WithLabels(map[string]string{\n+\t\t\"containerd.io/gc.bref.snapshot.\" + m.base.snapshotter: containerID,\n+\t}))\n+\tif err != nil {\n+\t\treturn target, err\n+\t}\n+\n+\t_, err = m.base.Mount(mounts, containerID)\n+\treturn target, err\n+}\n+\n+func (m *refCountMounter) WithTempMount(ctx context.Context, mounts []mount.Mount, f func(root string) error) error {\n+\treturn m.withTempMount(ctx, mounts, false, f)\n+}\n+\n+func (m *refCountMounter) WithReadonlyTempMount(ctx context.Context, mounts []mount.Mount, f func(root string) error) error {\n+\treturn m.withTempMount(ctx, mounts, true, f)\n+}\n+\n+// withTempMount keeps the mounts activated while they are mounted temporarily.\n+func (m *refCountMounter) withTempMount(ctx context.Context, mounts []mount.Mount, readonly bool, f func(root string) error) error {\n+\tkey := \"moby-\" + m.base.snapshotter + \"-tmp-\" + stringid.GenerateRandomID()\n+\t// Deferred first: a failed Activate may still have recorded the activation.\n+\tdefer func() {\n+\t\tif err := m.deactivate(context.WithoutCancel(ctx), key); err != nil {\n+\t\t\tlog.G(ctx).WithError(err).Warnf(\"failed to deactivate temporary mounts %s\", key)\n+\t\t}\n+\t}()\n+\tmounts, err := m.activate(ctx, key, mounts)\n+\tif err != nil {\n+\t\treturn err\n+\t}\n+\n+\tif readonly {\n+\t\treturn mount.WithReadonlyTempMount(ctx, mounts, f)\n+\t}\n+\treturn mount.WithTempMount(ctx, mounts, f)\n+}\n+\n+// activate activates the mounts with Mount Manager under key and returns what the caller still\n+// has to mount. The caller must deactivate key once they are unmounted.\n+func (m *refCountMounter) activate(ctx context.Context, key string, mounts []mount.Mount, opts ...mount.ActivateOpt) ([]mount.Mount, error) {\n+\tinfo, err := m.mm.Activate(ctx, key, mounts, opts...)\n+\tif cerrdefs.IsNotImplemented(err) {\n+\t\t// containerd's Mount Manager has no mounts to handle (e.g. overlayfs),\n+\t\t// or containerd has no Mount Manager, so the caller performs them all.\n+\t\treturn mounts, nil\n+\t}\n+\tif cerrdefs.IsAlreadyExists(err) {\n+\t\t// Reuse the activation that already exists under key, e.g. one left by a\n+\t\t// daemon that died between activating and mounting.\n+\t\tinfo, err = m.mm.Info(ctx, key)\n+\t\tif err != nil {\n+\t\t\treturn nil, fmt.Errorf(\"failed to get info on active mounts %s: %w\", key, err)\n+\t\t}\n+\t}\n+\tif err != nil {\n+\t\treturn nil, fmt.Errorf(\"failed to activate mounts %s: %w\", key, err)\n+\t}\n+\n+\tif len(info.System) == 0 && len(info.Active) > 0 {\n+\t\t// containerd's Mount Manager performed every mount under its own directory\n+\t\t// (e.g. a view of a single erofs layer). Let the caller bind the last mount\n+\t\t// point, which holds the resulting filesystem, to its target directory.\n+\t\treturn []mount.Mount{{\n+\t\t\tType:    \"bind\",\n+\t\t\tSource:  info.Active[len(info.Active)-1].MountPoint,\n+\t\t\tOptions: []string{\"rbind\"},\n+\t\t}}, nil\n+\t}\n+\t// containerd's Mount Manager performed the mounts that need it (e.g. the erofs\n+\t// layers) and left the rest (e.g. the overlay over them) to the caller.\n+\treturn info.System, nil\n+}\n+\n+func (m *refCountMounter) deactivate(ctx context.Context, key string) error {\n+\terr := m.mm.Deactivate(ctx, key)\n+\tif cerrdefs.IsNotFound(err) || cerrdefs.IsNotImplemented(err) {\n+\t\treturn nil\n+\t}\n+\treturn err\n+}\n+\n+// deactivateTarget deactivates the rootfs mounts of target once it is unmounted.\n+func (m *refCountMounter) deactivateTarget(target string) {",
+        "comment_created_at": "2026-11-26T15:27:34+00:00",
+        "comment_author": "thaJeztah",
+        "comment_body": "given that this is new code; should we already wire up the context? (caller can still call with `TODO`)",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "4720010978",
+        "repo_full_name": "moby/moby",
+        "pr_number": 54005,
+        "pr_file": "daemon/snapshotter/mount.go",
+        "discussion_id": "4710437257",
+        "commented_code": "@@ -64,14 +74,112 @@ func (m *refCountMounter) Mount(mounts []mount.Mount, containerID string) (targe\n \t\t\t\tif mntErr := unmount(target); mntErr != nil {\n \t\t\t\t\tlog.G(context.TODO()).Errorf(\"error unmounting %s: %v\", target, mntErr)\n \t\t\t\t}\n+\t\t\t\tm.deactivateTarget(target)\n \t\t\t\tif rmErr := os.Remove(target); rmErr != nil && !os.IsNotExist(rmErr) {\n \t\t\t\t\tlog.G(context.TODO()).Debugf(\"Failed to remove %s: %v: %v\", target, rmErr, err)\n \t\t\t\t}\n \t\t\t}\n \t\t}\n \t}()\n \n-\treturn m.base.Mount(mounts, containerID)\n+\t// The label ties the activation to the container's snapshot, so containerd GC\n+\t// keeps it while the snapshot exists and removes it with the snapshot.\n+\tmounts, err = m.activate(context.TODO(), m.activationKey(target), mounts, mount.WithLabels(map[string]string{\n+\t\t\"containerd.io/gc.bref.snapshot.\" + m.base.snapshotter: containerID,\n+\t}))\n+\tif err != nil {\n+\t\treturn target, err\n+\t}\n+\n+\t_, err = m.base.Mount(mounts, containerID)\n+\treturn target, err\n+}\n+\n+func (m *refCountMounter) WithTempMount(ctx context.Context, mounts []mount.Mount, f func(root string) error) error {\n+\treturn m.withTempMount(ctx, mounts, false, f)\n+}\n+\n+func (m *refCountMounter) WithReadonlyTempMount(ctx context.Context, mounts []mount.Mount, f func(root string) error) error {\n+\treturn m.withTempMount(ctx, mounts, true, f)\n+}\n+\n+// withTempMount keeps the mounts activated while they are mounted temporarily.\n+func (m *refCountMounter) withTempMount(ctx context.Context, mounts []mount.Mount, readonly bool, f func(root string) error) error {\n+\tkey := \"moby-\" + m.base.snapshotter + \"-tmp-\" + stringid.GenerateRandomID()\n+\t// Deferred first: a failed Activate may still have recorded the activation.\n+\tdefer func() {\n+\t\tif err := m.deactivate(context.WithoutCancel(ctx), key); err != nil {\n+\t\t\tlog.G(ctx).WithError(err).Warnf(\"failed to deactivate temporary mounts %s\", key)\n+\t\t}\n+\t}()\n+\tmounts, err := m.activate(ctx, key, mounts)\n+\tif err != nil {\n+\t\treturn err\n+\t}\n+\n+\tif readonly {\n+\t\treturn mount.WithReadonlyTempMount(ctx, mounts, f)\n+\t}\n+\treturn mount.WithTempMount(ctx, mounts, f)\n+}\n+\n+// activate activates the mounts with Mount Manager under key and returns what the caller still\n+// has to mount. The caller must deactivate key once they are unmounted.\n+func (m *refCountMounter) activate(ctx context.Context, key string, mounts []mount.Mount, opts ...mount.ActivateOpt) ([]mount.Mount, error) {\n+\tinfo, err := m.mm.Activate(ctx, key, mounts, opts...)\n+\tif cerrdefs.IsNotImplemented(err) {\n+\t\t// containerd's Mount Manager has no mounts to handle (e.g. overlayfs),\n+\t\t// or containerd has no Mount Manager, so the caller performs them all.\n+\t\treturn mounts, nil\n+\t}\n+\tif cerrdefs.IsAlreadyExists(err) {\n+\t\t// Reuse the activation that already exists under key, e.g. one left by a\n+\t\t// daemon that died between activating and mounting.\n+\t\tinfo, err = m.mm.Info(ctx, key)\n+\t\tif err != nil {\n+\t\t\treturn nil, fmt.Errorf(\"failed to get info on active mounts %s: %w\", key, err)\n+\t\t}\n+\t}\n+\tif err != nil {\n+\t\treturn nil, fmt.Errorf(\"failed to activate mounts %s: %w\", key, err)\n+\t}\n+\n+\tif len(info.System) == 0 && len(info.Active) > 0 {\n+\t\t// containerd's Mount Manager performed every mount under its own directory\n+\t\t// (e.g. a view of a single erofs layer). Let the caller bind the last mount\n+\t\t// point, which holds the resulting filesystem, to its target directory.\n+\t\treturn []mount.Mount{{\n+\t\t\tType:    \"bind\",\n+\t\t\tSource:  info.Active[len(info.Active)-1].MountPoint,\n+\t\t\tOptions: []string{\"rbind\"},\n+\t\t}}, nil\n+\t}\n+\t// containerd's Mount Manager performed the mounts that need it (e.g. the erofs\n+\t// layers) and left the rest (e.g. the overlay over them) to the caller.\n+\treturn info.System, nil\n+}\n+\n+func (m *refCountMounter) deactivate(ctx context.Context, key string) error {\n+\terr := m.mm.Deactivate(ctx, key)\n+\tif cerrdefs.IsNotFound(err) || cerrdefs.IsNotImplemented(err) {\n+\t\treturn nil\n+\t}\n+\treturn err\n+}\n+\n+// deactivateTarget deactivates the rootfs mounts of target once it is unmounted.\n+func (m *refCountMounter) deactivateTarget(target string) {",
+        "comment_created_at": "2026-11-27T13:32:39+00:00",
+        "comment_author": "mike-sul",
+        "comment_body": "Done, `deactivateTarget` takes a `ctx` now https://github.com/moby/moby/pull/54005/changes/226f8110dfb6b01434b3b2f630840ba81732a443.",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "4720600171",
+    "pr_number": 54005,
+    "pr_file": "daemon/snapshotter/mount.go",
+    "created_at": "2026-11-27T14:31:46+00:00",
+    "commented_code": null,
+    "repo_full_name": "moby/moby",
+    "discussion_comments": [
+      {
+        "comment_id": "4720600171",
+        "repo_full_name": "moby/moby",
+        "pr_number": 54005,
+        "pr_file": "daemon/snapshotter/mount.go",
+        "discussion_id": "4720600171",
+        "commented_code": null,
+        "comment_created_at": "2026-11-27T14:31:46+00:00",
+        "comment_author": "thaJeztah",
+        "comment_body": "Brought to you by my LLM, which noticed this; looks like a pre-existing issue, so out of scope, but possibly something to look at separately.\n\n> Not introduced by this PR, but should we acquire the per-target lock before incrementing the refcount? A concurrent caller could otherwise return successfully before the mount has completed, potentially leaving it with an unmounted path if the first caller fails. The same applies to the refcount decrement in `Unmount()`. Could be a follow-up.\n\n",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "4721539471",
+        "repo_full_name": "moby/moby",
+        "pr_number": 54005,
+        "pr_file": "daemon/snapshotter/mount.go",
+        "discussion_id": "4720600171",
+        "commented_code": null,
+        "comment_created_at": "2026-11-27T16:10:11+00:00",
+        "comment_author": "mike-sul",
+        "comment_body": "My LLM discovered it too. I didn't want to pull it into this PR since it is a pre-existing and deserves a separate PR.",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "3311740385",
+    "pr_number": 52709,
+    "pr_file": "daemon/daemon.go",
+    "created_at": "2026-05-27T15:06:59+00:00",
+    "commented_code": null,
+    "repo_full_name": "moby/moby",
+    "discussion_comments": [
+      {
+        "comment_id": "3311740385",
+        "repo_full_name": "moby/moby",
+        "pr_number": 52709,
+        "pr_file": "daemon/daemon.go",
+        "discussion_id": "3311740385",
+        "commented_code": null,
+        "comment_created_at": "2026-05-27T15:06:59+00:00",
+        "comment_author": "vvoland",
+        "comment_body": "We do some modification of the iterated `containers` slice inside a goroutine.\n\nIt's pre existing issue but IMO it's already risky thing..\n\nThe switch from bounding the goroutine creation instead of execution could make the problem worse.",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "3311743734",
+        "repo_full_name": "moby/moby",
+        "pr_number": 52709,
+        "pr_file": "daemon/daemon.go",
+        "discussion_id": "3311740385",
+        "commented_code": null,
+        "comment_created_at": "2026-05-27T15:07:30+00:00",
+        "comment_author": "vvoland",
+        "comment_body": "I'd feel safer if we kept the previous ordering. Unless we also get rid of the `containers` mutation.",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "3313654920",
+        "repo_full_name": "moby/moby",
+        "pr_number": 52709,
+        "pr_file": "daemon/daemon.go",
+        "discussion_id": "3311740385",
+        "commented_code": null,
+        "comment_created_at": "2026-05-27T20:29:03+00:00",
+        "comment_author": "Komzpa",
+        "comment_body": "Good point. I removed that concurrent mutation instead of keeping it as-is: failed registrations are now collected under the existing lock, and the `containers` map is updated only after `group.Wait()`.\n\nSo this path can still acquire the startup semaphore before starting the worker goroutine, but it no longer deletes from the map while the map is being iterated.",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "4294536872",
+    "pr_number": 53974,
+    "pr_file": "daemon/container/state_test.go",
+    "created_at": "2026-10-16T12:15:06+00:00",
+    "commented_code": "s := &State{}\n \n \ts.Lock()\n-\ts.SetRunning(nil, nil, time.Now())\n+\ts.Transition(Transition{To: container.StateRunning, StartedAt: time.Now()})\n \ts.Unlock()",
+    "repo_full_name": "moby/moby",
+    "discussion_comments": [
+      {
+        "comment_id": "4294536872",
+        "repo_full_name": "moby/moby",
+        "pr_number": 53974,
+        "pr_file": "daemon/container/state_test.go",
+        "discussion_id": "4294536872",
+        "commented_code": "@@ -205,18 +205,18 @@ func TestStateWaitReturnsExitStatusAfterRestart(t *testing.T) {\n \ts := &State{}\n \n \ts.Lock()\n-\ts.SetRunning(nil, nil, time.Now())\n+\ts.Transition(Transition{To: container.StateRunning, StartedAt: time.Now()})\n \ts.Unlock()",
+        "comment_created_at": "2026-10-16T12:15:06+00:00",
+        "comment_author": "thaJeztah",
+        "comment_body": "FWIW;\n\n- In these tests, locking seems ... unneeded (we do `s := &State{}` then immediately transition)\n- I haven't checked actual production code, but wondering if we could internalise the locking (ISTR there's cases though where we abuse the `State` lock as \"container lock\", so either we may need a separate \"I know what I'm doing\" in addition to a \"safe to use\" method (handling locking internally).\n- \u261d\ufe0f that said; we should look if we must continue that \"one lock for both container _and_ state\"? If we could have state-changes to be \"safe to use\", and keep container locking separate (?).\n\nAlso, from this test; it looks like effectively we're trying to make up for a missing constructor (or a missing property of the `State` type to make its zero value usable).\n\n- We could either make the zero value usable (but may be tricky with the fields also being exported currently)\n- Or have a `New()` constructor (defaulting to `Created` state?)\n",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "3653096232",
+    "pr_number": 53158,
+    "pr_file": "daemon/logger/awslogs/cloudwatchlogs.go",
+    "created_at": "2026-07-26T18:04:14+00:00",
+    "commented_code": "func (l *logStream) Close() error {\n \tl.closed.Store(true)\n \tl.messages.Close()\n+\tclose(l.closedCh)",
+    "repo_full_name": "moby/moby",
+    "discussion_comments": [
+      {
+        "comment_id": "3653096232",
+        "repo_full_name": "moby/moby",
+        "pr_number": 53158,
+        "pr_file": "daemon/logger/awslogs/cloudwatchlogs.go",
+        "discussion_id": "3653096232",
+        "commented_code": "@@ -432,6 +443,7 @@ func (l *logStream) Log(msg *logger.Message) error {\n func (l *logStream) Close() error {\n \tl.closed.Store(true)\n \tl.messages.Close()\n+\tclose(l.closedCh)",
+        "comment_created_at": "2026-07-26T18:04:14+00:00",
+        "comment_author": "thaJeztah",
+        "comment_body": "I think this would panic if it's closed already; we could use s `sync.Once` for close;\n\n```go\nfunc (l *logStream) Close() error {\n\tl.closeOnce.Do(func() {\n\t\tclose(l.closedCh)\n\t\tl.messages.Close()\n\t})\n\treturn nil\n}\n```",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "4286053862",
+    "pr_number": 53947,
+    "pr_file": "daemon/container/state.go",
+    "created_at": "2026-10-15T17:14:24+00:00",
+    "commented_code": "}\n }\n \n+// SetPaused sets the container state to \"paused\" without locking.\n+func (s *State) SetPaused() {\n+\ts.Paused = true\n+\ts.notifyWatchers()\n+}\n+\n+// SetUnpaused clears the container's \"paused\" state without locking.\n+func (s *State) SetUnpaused() {\n+\ts.Paused = false\n+\ts.notifyWatchers()\n+}\n+\n+// SetDead sets the container state to \"dead\" without locking.\n+func (s *State) SetDead() {\n+\ts.Dead = true\n+\ts.notifyWatchers()\n+}",
+    "repo_full_name": "moby/moby",
+    "discussion_comments": [
+      {
+        "comment_id": "4286053862",
+        "repo_full_name": "moby/moby",
+        "pr_number": 53947,
+        "pr_file": "daemon/container/state.go",
+        "discussion_id": "4286053862",
+        "commented_code": "@@ -320,6 +334,24 @@ func (s *State) SetError(err error) {\n \t}\n }\n \n+// SetPaused sets the container state to \"paused\" without locking.\n+func (s *State) SetPaused() {\n+\ts.Paused = true\n+\ts.notifyWatchers()\n+}\n+\n+// SetUnpaused clears the container's \"paused\" state without locking.\n+func (s *State) SetUnpaused() {\n+\ts.Paused = false\n+\ts.notifyWatchers()\n+}\n+\n+// SetDead sets the container state to \"dead\" without locking.\n+func (s *State) SetDead() {\n+\ts.Dead = true\n+\ts.notifyWatchers()\n+}",
+        "comment_created_at": "2026-10-15T17:14:24+00:00",
+        "comment_author": "thaJeztah",
+        "comment_body": "Perhaps we should look at the overall API; effectively all operations on the state are also a state _change_. Not all parts of the state may be \"mutually exclusive\" (paused + running), but still each is a change in state. \n\nA more uniform API for this could also help cleaning up the messy locking we have in many places. Something like; some slight \"thinking out loud\";\n\n\n```go\ntype Snapshot struct {\n    Status     Status\n    PID        int\n    ExitCode   int\n    Error      error\n    OOMKilled  bool\n    StartedAt  time.Time\n    FinishedAt time.Time\n}\n\ntype Transition struct {\n    To       Status\n    ExitCode int\n    Error    error\n}\n\ntype StateChange struct {\n    Previous Snapshot\n    Current  Snapshot\n}\n\nfunc (s *State) Transition(next Transition) (StateChange, error)\n```\n\nThen (for example);\n\n```go\nchange, err := state.Transition(Transition{\n    To:       StatusExited,\n    ExitCode: 137,\n})\n```\n\n\nAnd we could have a method to get a snapshot of the current state, which could make it more solid to handle it without doing the messy locking (?);\n\n```go\nsnapshot := state.Snapshot()\n```\n",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "4288934175",
+        "repo_full_name": "moby/moby",
+        "pr_number": 53947,
+        "pr_file": "daemon/container/state.go",
+        "discussion_id": "4286053862",
+        "commented_code": "@@ -320,6 +334,24 @@ func (s *State) SetError(err error) {\n \t}\n }\n \n+// SetPaused sets the container state to \"paused\" without locking.\n+func (s *State) SetPaused() {\n+\ts.Paused = true\n+\ts.notifyWatchers()\n+}\n+\n+// SetUnpaused clears the container's \"paused\" state without locking.\n+func (s *State) SetUnpaused() {\n+\ts.Paused = false\n+\ts.notifyWatchers()\n+}\n+\n+// SetDead sets the container state to \"dead\" without locking.\n+func (s *State) SetDead() {\n+\ts.Dead = true\n+\ts.notifyWatchers()\n+}",
+        "comment_created_at": "2026-10-15T22:31:17+00:00",
+        "comment_author": "vvoland",
+        "comment_body": "Gave it a try here: https://github.com/moby/moby/pull/53974\r\n\r\nI'd like to keep it out of this PR as it's an internal daemon implementation.",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "4285809208",
+    "pr_number": 53950,
+    "pr_file": "daemon/container/state.go",
+    "created_at": "2026-10-15T16:49:32+00:00",
+    "commented_code": "// SetRemovalError is to be called in case a container remove failed.\n // It sets an error and notifies all waiters.\n func (s *State) SetRemovalError(err error) {\n-\ts.SetError(err)\n \ts.Lock()\n+\ts.SetError(err)",
+    "repo_full_name": "moby/moby",
+    "discussion_comments": [
+      {
+        "comment_id": "4285809208",
+        "repo_full_name": "moby/moby",
+        "pr_number": 53950,
+        "pr_file": "daemon/container/state.go",
+        "discussion_id": "4285809208",
+        "commented_code": "@@ -400,8 +400,8 @@ func (s *State) SetRemoved() {\n // SetRemovalError is to be called in case a container remove failed.\n // It sets an error and notifies all waiters.\n func (s *State) SetRemovalError(err error) {\n-\ts.SetError(err)\n \ts.Lock()\n+\ts.SetError(err)",
+        "comment_created_at": "2026-10-15T16:49:32+00:00",
+        "comment_author": "thaJeztah",
+        "comment_body": "I think we should consider open-coding this. `State` has various methods that imply they are safe for concurrency, but aren't, and `SetError` is one of them; open-coding removes that expectation, and given that we're actually locking the state here is probably better;\n\n\n```go\ns.ErrorMsg = \"\"\nif err != nil {\n\ts.ErrorMsg = err.Error()\n}\n```\n\n",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "1288653687",
+    "pr_number": 41828,
+    "pr_file": "pkg/broadcaster/unbuffered.go",
+    "created_at": "2023-08-09T14:53:39+00:00",
+    "commented_code": "package broadcaster // import \"github.com/docker/docker/pkg/broadcaster\"\n \n import (\n+\t\"context\"\n \t\"io\"\n \t\"sync\"\n+\t\"sync/atomic\"\n )\n \n // Unbuffered accumulates multiple io.WriteCloser by stream.\n type Unbuffered struct {\n-\tmu      sync.Mutex\n-\twriters []io.WriteCloser\n+\twritersUpdateMu sync.Mutex\n+\twritersWriteMu  sync.Mutex\n+\twriters         *[]io.WriteCloser\n }\n \n // Add adds new io.WriteCloser.\n func (w *Unbuffered) Add(writer io.WriteCloser) {\n-\tw.mu.Lock()\n-\tw.writers = append(w.writers, writer)\n-\tw.mu.Unlock()\n+\tw.writersWriteMu.Lock()\n+\tw.writersUpdateMu.Lock()\n+\n+\tif w.writers == nil {\n+\t\tw.writers = new([]io.WriteCloser)\n+\t}\n+\t*w.writers = append(*w.writers, writer)\n+\n+\tw.writersUpdateMu.Unlock()\n+\tw.writersWriteMu.Unlock()\n }\n \n // Write writes bytes to all writers. Failed writers will be evicted during\n // this call.\n func (w *Unbuffered) Write(p []byte) (n int, err error) {\n-\tw.mu.Lock()\n+\tw.writersWriteMu.Lock()\n+\tdefer w.writersWriteMu.Unlock()\n+\n+\tw.writersUpdateMu.Lock()\n+\n+\t// make a copy of w.writers. Even if .CleanContext sets w.writers, this\n+\t// Write call will still use it's valid copy\n+\twriters := w.writers\n+\n+\t// release w.writersUpdateMu. This allows CleanContext to set w.writers\n+\t// to nil - but this Write call won't be affected by this, as it uses a copy\n+\t// of that pointer. We will also be able to safely iterate over *writers:\n+\t// clean methods never resize the slice (they only may set pointer to nil),\n+\t// and Add and Write require w.writersWriteMu, which we are still holding\n+\tw.writersUpdateMu.Unlock()\n+\n+\tif writers == nil {\n+\t\treturn\n+\t}\n+\n \tvar evict []int\n-\tfor i, sw := range w.writers {\n+\tfor i, sw := range *writers {\n \t\tif n, err := sw.Write(p); err != nil || n != len(p) {\n \t\t\t// On error, evict the writer\n \t\t\tevict = append(evict, i)\n \t\t}\n \t}\n+\n+\tw.writersUpdateMu.Lock()\n+\t// at this point w.writers might have already been set to nil, but we're\n+\t// not affected by this as we are using a copy\n \tfor n, i := range evict {\n-\t\tw.writers = append(w.writers[:i-n], w.writers[i-n+1:]...)\n+\t\t*writers = append((*writers)[:i-n], (*writers)[i-n+1:]...)\n \t}\n-\tw.mu.Unlock()\n+\tw.writersUpdateMu.Unlock()\n+\n \treturn len(p), nil\n }\n \n+func (w *Unbuffered) cleanUnlocked() {\n+\tif w.writers == nil {\n+\t\treturn\n+\t}\n+\tfor _, sw := range *w.writers {\n+\t\tsw.Close()\n+\t}\n+\tw.writers = nil\n+}\n+\n+func (w *Unbuffered) cleanWithWriteLock() {\n+\tw.writersUpdateMu.Lock()\n+\tw.cleanUnlocked()\n+\tw.writersUpdateMu.Unlock()\n+}\n+\n // Clean closes and removes all writers. Last non-eol-terminated part of data\n // will be saved.\n func (w *Unbuffered) Clean() error {\n-\tw.mu.Lock()\n-\tfor _, sw := range w.writers {\n-\t\tsw.Close()\n+\tw.writersWriteMu.Lock()\n+\n+\tw.cleanWithWriteLock()\n+\n+\tw.writersWriteMu.Unlock()\n+\treturn nil",
+    "repo_full_name": "moby/moby",
+    "discussion_comments": [
+      {
+        "comment_id": "1288653687",
+        "repo_full_name": "moby/moby",
+        "pr_number": 41828,
+        "pr_file": "pkg/broadcaster/unbuffered.go",
+        "discussion_id": "1288653687",
+        "commented_code": "@@ -1,49 +1,141 @@\n package broadcaster // import \"github.com/docker/docker/pkg/broadcaster\"\n \n import (\n+\t\"context\"\n \t\"io\"\n \t\"sync\"\n+\t\"sync/atomic\"\n )\n \n // Unbuffered accumulates multiple io.WriteCloser by stream.\n type Unbuffered struct {\n-\tmu      sync.Mutex\n-\twriters []io.WriteCloser\n+\twritersUpdateMu sync.Mutex\n+\twritersWriteMu  sync.Mutex\n+\twriters         *[]io.WriteCloser\n }\n \n // Add adds new io.WriteCloser.\n func (w *Unbuffered) Add(writer io.WriteCloser) {\n-\tw.mu.Lock()\n-\tw.writers = append(w.writers, writer)\n-\tw.mu.Unlock()\n+\tw.writersWriteMu.Lock()\n+\tw.writersUpdateMu.Lock()\n+\n+\tif w.writers == nil {\n+\t\tw.writers = new([]io.WriteCloser)\n+\t}\n+\t*w.writers = append(*w.writers, writer)\n+\n+\tw.writersUpdateMu.Unlock()\n+\tw.writersWriteMu.Unlock()\n }\n \n // Write writes bytes to all writers. Failed writers will be evicted during\n // this call.\n func (w *Unbuffered) Write(p []byte) (n int, err error) {\n-\tw.mu.Lock()\n+\tw.writersWriteMu.Lock()\n+\tdefer w.writersWriteMu.Unlock()\n+\n+\tw.writersUpdateMu.Lock()\n+\n+\t// make a copy of w.writers. Even if .CleanContext sets w.writers, this\n+\t// Write call will still use it's valid copy\n+\twriters := w.writers\n+\n+\t// release w.writersUpdateMu. This allows CleanContext to set w.writers\n+\t// to nil - but this Write call won't be affected by this, as it uses a copy\n+\t// of that pointer. We will also be able to safely iterate over *writers:\n+\t// clean methods never resize the slice (they only may set pointer to nil),\n+\t// and Add and Write require w.writersWriteMu, which we are still holding\n+\tw.writersUpdateMu.Unlock()\n+\n+\tif writers == nil {\n+\t\treturn\n+\t}\n+\n \tvar evict []int\n-\tfor i, sw := range w.writers {\n+\tfor i, sw := range *writers {\n \t\tif n, err := sw.Write(p); err != nil || n != len(p) {\n \t\t\t// On error, evict the writer\n \t\t\tevict = append(evict, i)\n \t\t}\n \t}\n+\n+\tw.writersUpdateMu.Lock()\n+\t// at this point w.writers might have already been set to nil, but we're\n+\t// not affected by this as we are using a copy\n \tfor n, i := range evict {\n-\t\tw.writers = append(w.writers[:i-n], w.writers[i-n+1:]...)\n+\t\t*writers = append((*writers)[:i-n], (*writers)[i-n+1:]...)\n \t}\n-\tw.mu.Unlock()\n+\tw.writersUpdateMu.Unlock()\n+\n \treturn len(p), nil\n }\n \n+func (w *Unbuffered) cleanUnlocked() {\n+\tif w.writers == nil {\n+\t\treturn\n+\t}\n+\tfor _, sw := range *w.writers {\n+\t\tsw.Close()\n+\t}\n+\tw.writers = nil\n+}\n+\n+func (w *Unbuffered) cleanWithWriteLock() {\n+\tw.writersUpdateMu.Lock()\n+\tw.cleanUnlocked()\n+\tw.writersUpdateMu.Unlock()\n+}\n+\n // Clean closes and removes all writers. Last non-eol-terminated part of data\n // will be saved.\n func (w *Unbuffered) Clean() error {\n-\tw.mu.Lock()\n-\tfor _, sw := range w.writers {\n-\t\tsw.Close()\n+\tw.writersWriteMu.Lock()\n+\n+\tw.cleanWithWriteLock()\n+\n+\tw.writersWriteMu.Unlock()\n+\treturn nil",
+        "comment_created_at": "2023-08-09T14:53:39+00:00",
+        "comment_author": "laurazard",
+        "comment_body": "```suggestion\r\n\tw.writersWriteMu.Lock()\r\n\tdefer w.writersWriteMu.Unlock()\r\n\r\n\tw.cleanWithWriteLock()\r\n\treturn nil\r\n```",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "1288655254",
+    "pr_number": 41828,
+    "pr_file": "pkg/broadcaster/unbuffered.go",
+    "created_at": "2023-08-09T14:54:14+00:00",
+    "commented_code": "package broadcaster // import \"github.com/docker/docker/pkg/broadcaster\"\n \n import (\n+\t\"context\"\n \t\"io\"\n \t\"sync\"\n+\t\"sync/atomic\"\n )\n \n // Unbuffered accumulates multiple io.WriteCloser by stream.\n type Unbuffered struct {\n-\tmu      sync.Mutex\n-\twriters []io.WriteCloser\n+\twritersUpdateMu sync.Mutex\n+\twritersWriteMu  sync.Mutex\n+\twriters         *[]io.WriteCloser\n }\n \n // Add adds new io.WriteCloser.\n func (w *Unbuffered) Add(writer io.WriteCloser) {\n-\tw.mu.Lock()\n-\tw.writers = append(w.writers, writer)\n-\tw.mu.Unlock()\n+\tw.writersWriteMu.Lock()\n+\tw.writersUpdateMu.Lock()\n+\n+\tif w.writers == nil {\n+\t\tw.writers = new([]io.WriteCloser)\n+\t}\n+\t*w.writers = append(*w.writers, writer)\n+\n+\tw.writersUpdateMu.Unlock()\n+\tw.writersWriteMu.Unlock()\n }\n \n // Write writes bytes to all writers. Failed writers will be evicted during\n // this call.\n func (w *Unbuffered) Write(p []byte) (n int, err error) {\n-\tw.mu.Lock()\n+\tw.writersWriteMu.Lock()\n+\tdefer w.writersWriteMu.Unlock()\n+\n+\tw.writersUpdateMu.Lock()\n+\n+\t// make a copy of w.writers. Even if .CleanContext sets w.writers, this\n+\t// Write call will still use it's valid copy\n+\twriters := w.writers\n+\n+\t// release w.writersUpdateMu. This allows CleanContext to set w.writers\n+\t// to nil - but this Write call won't be affected by this, as it uses a copy\n+\t// of that pointer. We will also be able to safely iterate over *writers:\n+\t// clean methods never resize the slice (they only may set pointer to nil),\n+\t// and Add and Write require w.writersWriteMu, which we are still holding\n+\tw.writersUpdateMu.Unlock()\n+\n+\tif writers == nil {\n+\t\treturn\n+\t}\n+\n \tvar evict []int\n-\tfor i, sw := range w.writers {\n+\tfor i, sw := range *writers {\n \t\tif n, err := sw.Write(p); err != nil || n != len(p) {\n \t\t\t// On error, evict the writer\n \t\t\tevict = append(evict, i)\n \t\t}\n \t}\n+\n+\tw.writersUpdateMu.Lock()\n+\t// at this point w.writers might have already been set to nil, but we're\n+\t// not affected by this as we are using a copy\n \tfor n, i := range evict {\n-\t\tw.writers = append(w.writers[:i-n], w.writers[i-n+1:]...)\n+\t\t*writers = append((*writers)[:i-n], (*writers)[i-n+1:]...)\n \t}\n-\tw.mu.Unlock()\n+\tw.writersUpdateMu.Unlock()\n+\n \treturn len(p), nil\n }\n \n+func (w *Unbuffered) cleanUnlocked() {\n+\tif w.writers == nil {\n+\t\treturn\n+\t}\n+\tfor _, sw := range *w.writers {\n+\t\tsw.Close()\n+\t}\n+\tw.writers = nil\n+}\n+\n+func (w *Unbuffered) cleanWithWriteLock() {\n+\tw.writersUpdateMu.Lock()\n+\tw.cleanUnlocked()\n+\tw.writersUpdateMu.Unlock()\n+}\n+\n // Clean closes and removes all writers. Last non-eol-terminated part of data\n // will be saved.\n func (w *Unbuffered) Clean() error {\n-\tw.mu.Lock()\n-\tfor _, sw := range w.writers {\n-\t\tsw.Close()\n+\tw.writersWriteMu.Lock()\n+\n+\tw.cleanWithWriteLock()\n+\n+\tw.writersWriteMu.Unlock()\n+\treturn nil\n+}\n+\n+// CleanContext closes and removes all writers.\n+// CleanContext supports timeouts via the context to unblock and forcefully\n+// close the io streams. This function should only be used if all writers\n+// added to Unbuffered support concurrent calls to Close and Write: it will\n+// call Close while Write may be in progress in order to forcefully close\n+// writers\n+func (w *Unbuffered) CleanContext(ctx context.Context) error {\n+\t// there is essentially a race between normal cleaning (done while holding\n+\t// w.writersWriteMu) and forceful one - cleaningUnderway is used to tell\n+\t// who won the race and avoid double cleanup\n+\tvar cleaningUnderway int32 = 0",
+    "repo_full_name": "moby/moby",
+    "discussion_comments": [
+      {
+        "comment_id": "1288655254",
+        "repo_full_name": "moby/moby",
+        "pr_number": 41828,
+        "pr_file": "pkg/broadcaster/unbuffered.go",
+        "discussion_id": "1288655254",
+        "commented_code": "@@ -1,49 +1,141 @@\n package broadcaster // import \"github.com/docker/docker/pkg/broadcaster\"\n \n import (\n+\t\"context\"\n \t\"io\"\n \t\"sync\"\n+\t\"sync/atomic\"\n )\n \n // Unbuffered accumulates multiple io.WriteCloser by stream.\n type Unbuffered struct {\n-\tmu      sync.Mutex\n-\twriters []io.WriteCloser\n+\twritersUpdateMu sync.Mutex\n+\twritersWriteMu  sync.Mutex\n+\twriters         *[]io.WriteCloser\n }\n \n // Add adds new io.WriteCloser.\n func (w *Unbuffered) Add(writer io.WriteCloser) {\n-\tw.mu.Lock()\n-\tw.writers = append(w.writers, writer)\n-\tw.mu.Unlock()\n+\tw.writersWriteMu.Lock()\n+\tw.writersUpdateMu.Lock()\n+\n+\tif w.writers == nil {\n+\t\tw.writers = new([]io.WriteCloser)\n+\t}\n+\t*w.writers = append(*w.writers, writer)\n+\n+\tw.writersUpdateMu.Unlock()\n+\tw.writersWriteMu.Unlock()\n }\n \n // Write writes bytes to all writers. Failed writers will be evicted during\n // this call.\n func (w *Unbuffered) Write(p []byte) (n int, err error) {\n-\tw.mu.Lock()\n+\tw.writersWriteMu.Lock()\n+\tdefer w.writersWriteMu.Unlock()\n+\n+\tw.writersUpdateMu.Lock()\n+\n+\t// make a copy of w.writers. Even if .CleanContext sets w.writers, this\n+\t// Write call will still use it's valid copy\n+\twriters := w.writers\n+\n+\t// release w.writersUpdateMu. This allows CleanContext to set w.writers\n+\t// to nil - but this Write call won't be affected by this, as it uses a copy\n+\t// of that pointer. We will also be able to safely iterate over *writers:\n+\t// clean methods never resize the slice (they only may set pointer to nil),\n+\t// and Add and Write require w.writersWriteMu, which we are still holding\n+\tw.writersUpdateMu.Unlock()\n+\n+\tif writers == nil {\n+\t\treturn\n+\t}\n+\n \tvar evict []int\n-\tfor i, sw := range w.writers {\n+\tfor i, sw := range *writers {\n \t\tif n, err := sw.Write(p); err != nil || n != len(p) {\n \t\t\t// On error, evict the writer\n \t\t\tevict = append(evict, i)\n \t\t}\n \t}\n+\n+\tw.writersUpdateMu.Lock()\n+\t// at this point w.writers might have already been set to nil, but we're\n+\t// not affected by this as we are using a copy\n \tfor n, i := range evict {\n-\t\tw.writers = append(w.writers[:i-n], w.writers[i-n+1:]...)\n+\t\t*writers = append((*writers)[:i-n], (*writers)[i-n+1:]...)\n \t}\n-\tw.mu.Unlock()\n+\tw.writersUpdateMu.Unlock()\n+\n \treturn len(p), nil\n }\n \n+func (w *Unbuffered) cleanUnlocked() {\n+\tif w.writers == nil {\n+\t\treturn\n+\t}\n+\tfor _, sw := range *w.writers {\n+\t\tsw.Close()\n+\t}\n+\tw.writers = nil\n+}\n+\n+func (w *Unbuffered) cleanWithWriteLock() {\n+\tw.writersUpdateMu.Lock()\n+\tw.cleanUnlocked()\n+\tw.writersUpdateMu.Unlock()\n+}\n+\n // Clean closes and removes all writers. Last non-eol-terminated part of data\n // will be saved.\n func (w *Unbuffered) Clean() error {\n-\tw.mu.Lock()\n-\tfor _, sw := range w.writers {\n-\t\tsw.Close()\n+\tw.writersWriteMu.Lock()\n+\n+\tw.cleanWithWriteLock()\n+\n+\tw.writersWriteMu.Unlock()\n+\treturn nil\n+}\n+\n+// CleanContext closes and removes all writers.\n+// CleanContext supports timeouts via the context to unblock and forcefully\n+// close the io streams. This function should only be used if all writers\n+// added to Unbuffered support concurrent calls to Close and Write: it will\n+// call Close while Write may be in progress in order to forcefully close\n+// writers\n+func (w *Unbuffered) CleanContext(ctx context.Context) error {\n+\t// there is essentially a race between normal cleaning (done while holding\n+\t// w.writersWriteMu) and forceful one - cleaningUnderway is used to tell\n+\t// who won the race and avoid double cleanup\n+\tvar cleaningUnderway int32 = 0",
+        "comment_created_at": "2023-08-09T14:54:14+00:00",
+        "comment_author": "laurazard",
+        "comment_body": "```suggestion\r\n\tvar cleaningUnderway int32\r\n```\r\n\r\n(0 is the 0 value for int32).\r\n\r\nAlternatively, using an `atomic.Bool` for this var would make it's purpose clearer.",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "1299403557",
+        "repo_full_name": "moby/moby",
+        "pr_number": 41828,
+        "pr_file": "pkg/broadcaster/unbuffered.go",
+        "discussion_id": "1288655254",
+        "commented_code": "@@ -1,49 +1,141 @@\n package broadcaster // import \"github.com/docker/docker/pkg/broadcaster\"\n \n import (\n+\t\"context\"\n \t\"io\"\n \t\"sync\"\n+\t\"sync/atomic\"\n )\n \n // Unbuffered accumulates multiple io.WriteCloser by stream.\n type Unbuffered struct {\n-\tmu      sync.Mutex\n-\twriters []io.WriteCloser\n+\twritersUpdateMu sync.Mutex\n+\twritersWriteMu  sync.Mutex\n+\twriters         *[]io.WriteCloser\n }\n \n // Add adds new io.WriteCloser.\n func (w *Unbuffered) Add(writer io.WriteCloser) {\n-\tw.mu.Lock()\n-\tw.writers = append(w.writers, writer)\n-\tw.mu.Unlock()\n+\tw.writersWriteMu.Lock()\n+\tw.writersUpdateMu.Lock()\n+\n+\tif w.writers == nil {\n+\t\tw.writers = new([]io.WriteCloser)\n+\t}\n+\t*w.writers = append(*w.writers, writer)\n+\n+\tw.writersUpdateMu.Unlock()\n+\tw.writersWriteMu.Unlock()\n }\n \n // Write writes bytes to all writers. Failed writers will be evicted during\n // this call.\n func (w *Unbuffered) Write(p []byte) (n int, err error) {\n-\tw.mu.Lock()\n+\tw.writersWriteMu.Lock()\n+\tdefer w.writersWriteMu.Unlock()\n+\n+\tw.writersUpdateMu.Lock()\n+\n+\t// make a copy of w.writers. Even if .CleanContext sets w.writers, this\n+\t// Write call will still use it's valid copy\n+\twriters := w.writers\n+\n+\t// release w.writersUpdateMu. This allows CleanContext to set w.writers\n+\t// to nil - but this Write call won't be affected by this, as it uses a copy\n+\t// of that pointer. We will also be able to safely iterate over *writers:\n+\t// clean methods never resize the slice (they only may set pointer to nil),\n+\t// and Add and Write require w.writersWriteMu, which we are still holding\n+\tw.writersUpdateMu.Unlock()\n+\n+\tif writers == nil {\n+\t\treturn\n+\t}\n+\n \tvar evict []int\n-\tfor i, sw := range w.writers {\n+\tfor i, sw := range *writers {\n \t\tif n, err := sw.Write(p); err != nil || n != len(p) {\n \t\t\t// On error, evict the writer\n \t\t\tevict = append(evict, i)\n \t\t}\n \t}\n+\n+\tw.writersUpdateMu.Lock()\n+\t// at this point w.writers might have already been set to nil, but we're\n+\t// not affected by this as we are using a copy\n \tfor n, i := range evict {\n-\t\tw.writers = append(w.writers[:i-n], w.writers[i-n+1:]...)\n+\t\t*writers = append((*writers)[:i-n], (*writers)[i-n+1:]...)\n \t}\n-\tw.mu.Unlock()\n+\tw.writersUpdateMu.Unlock()\n+\n \treturn len(p), nil\n }\n \n+func (w *Unbuffered) cleanUnlocked() {\n+\tif w.writers == nil {\n+\t\treturn\n+\t}\n+\tfor _, sw := range *w.writers {\n+\t\tsw.Close()\n+\t}\n+\tw.writers = nil\n+}\n+\n+func (w *Unbuffered) cleanWithWriteLock() {\n+\tw.writersUpdateMu.Lock()\n+\tw.cleanUnlocked()\n+\tw.writersUpdateMu.Unlock()\n+}\n+\n // Clean closes and removes all writers. Last non-eol-terminated part of data\n // will be saved.\n func (w *Unbuffered) Clean() error {\n-\tw.mu.Lock()\n-\tfor _, sw := range w.writers {\n-\t\tsw.Close()\n+\tw.writersWriteMu.Lock()\n+\n+\tw.cleanWithWriteLock()\n+\n+\tw.writersWriteMu.Unlock()\n+\treturn nil\n+}\n+\n+// CleanContext closes and removes all writers.\n+// CleanContext supports timeouts via the context to unblock and forcefully\n+// close the io streams. This function should only be used if all writers\n+// added to Unbuffered support concurrent calls to Close and Write: it will\n+// call Close while Write may be in progress in order to forcefully close\n+// writers\n+func (w *Unbuffered) CleanContext(ctx context.Context) error {\n+\t// there is essentially a race between normal cleaning (done while holding\n+\t// w.writersWriteMu) and forceful one - cleaningUnderway is used to tell\n+\t// who won the race and avoid double cleanup\n+\tvar cleaningUnderway int32 = 0",
+        "comment_created_at": "2023-08-20T16:32:55+00:00",
+        "comment_author": "asterite3",
+        "comment_body": "Sure thing! -)\r\n\r\n`atomic.Bool` was not yet added to Go language when I was making this PR. Now that it's added, I will switch to it, it is indeed better",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "1288657984",
+    "pr_number": 41828,
+    "pr_file": "pkg/broadcaster/unbuffered.go",
+    "created_at": "2023-08-09T14:55:07+00:00",
+    "commented_code": "package broadcaster // import \"github.com/docker/docker/pkg/broadcaster\"\n \n import (\n+\t\"context\"\n \t\"io\"\n \t\"sync\"\n+\t\"sync/atomic\"\n )\n \n // Unbuffered accumulates multiple io.WriteCloser by stream.\n type Unbuffered struct {\n-\tmu      sync.Mutex\n-\twriters []io.WriteCloser\n+\twritersUpdateMu sync.Mutex\n+\twritersWriteMu  sync.Mutex\n+\twriters         *[]io.WriteCloser\n }\n \n // Add adds new io.WriteCloser.\n func (w *Unbuffered) Add(writer io.WriteCloser) {\n-\tw.mu.Lock()\n-\tw.writers = append(w.writers, writer)\n-\tw.mu.Unlock()\n+\tw.writersWriteMu.Lock()\n+\tw.writersUpdateMu.Lock()\n+\n+\tif w.writers == nil {\n+\t\tw.writers = new([]io.WriteCloser)\n+\t}\n+\t*w.writers = append(*w.writers, writer)\n+\n+\tw.writersUpdateMu.Unlock()\n+\tw.writersWriteMu.Unlock()",
+    "repo_full_name": "moby/moby",
+    "discussion_comments": [
+      {
+        "comment_id": "1288657984",
+        "repo_full_name": "moby/moby",
+        "pr_number": 41828,
+        "pr_file": "pkg/broadcaster/unbuffered.go",
+        "discussion_id": "1288657984",
+        "commented_code": "@@ -1,49 +1,141 @@\n package broadcaster // import \"github.com/docker/docker/pkg/broadcaster\"\n \n import (\n+\t\"context\"\n \t\"io\"\n \t\"sync\"\n+\t\"sync/atomic\"\n )\n \n // Unbuffered accumulates multiple io.WriteCloser by stream.\n type Unbuffered struct {\n-\tmu      sync.Mutex\n-\twriters []io.WriteCloser\n+\twritersUpdateMu sync.Mutex\n+\twritersWriteMu  sync.Mutex\n+\twriters         *[]io.WriteCloser\n }\n \n // Add adds new io.WriteCloser.\n func (w *Unbuffered) Add(writer io.WriteCloser) {\n-\tw.mu.Lock()\n-\tw.writers = append(w.writers, writer)\n-\tw.mu.Unlock()\n+\tw.writersWriteMu.Lock()\n+\tw.writersUpdateMu.Lock()\n+\n+\tif w.writers == nil {\n+\t\tw.writers = new([]io.WriteCloser)\n+\t}\n+\t*w.writers = append(*w.writers, writer)\n+\n+\tw.writersUpdateMu.Unlock()\n+\tw.writersWriteMu.Unlock()",
+        "comment_created_at": "2023-08-09T14:55:07+00:00",
+        "comment_author": "laurazard",
+        "comment_body": "```suggestion\r\n\tw.writersWriteMu.Lock()\r\n\tdefer w.writersWriteMu.Unlock()\r\n\tw.writersUpdateMu.Lock()\r\n\tdefer w.writersUpdateMu.Unlock()\r\n\r\n\tif w.writers == nil {\r\n\t\tw.writers = new([]io.WriteCloser)\r\n\t}\r\n\t*w.writers = append(*w.writers, writer)\r\n```",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "1288694825",
+    "pr_number": 41828,
+    "pr_file": "container/container.go",
+    "created_at": "2023-08-09T15:12:02+00:00",
+    "commented_code": "func (i *rio) Close() error {\n \ti.IO.Close()\n \n-\treturn i.sc.CloseStreams()\n+\treturn i.sc.CloseStreams(context.Background())",
+    "repo_full_name": "moby/moby",
+    "discussion_comments": [
+      {
+        "comment_id": "1288694825",
+        "repo_full_name": "moby/moby",
+        "pr_number": 41828,
+        "pr_file": "container/container.go",
+        "discussion_id": "1288694825",
+        "commented_code": "@@ -803,7 +803,7 @@ type rio struct {\n func (i *rio) Close() error {\n \ti.IO.Close()\n \n-\treturn i.sc.CloseStreams()\n+\treturn i.sc.CloseStreams(context.Background())",
+        "comment_created_at": "2023-08-09T15:12:02+00:00",
+        "comment_author": "laurazard",
+        "comment_body": "We should probably have a default timeout here \u2013 otherwise, cases like https://github.com/moby/moby/issues/46078#issuecomment-1667840537\r\n\r\nwhere the blocking call to `CloseStreams` comes from containerd are still going to block.\r\n\r\nRelevant stacktrace:\r\n```\r\ngoroutine 1174391 [sync.Mutex.Lock, 508 minutes]:\r\nsync.runtime_SemacquireMutex(0x5557d0292f56?, 0xa0?, 0xa3?)\r\n\t/usr/local/go/src/runtime/sema.go:77 +0x26\r\nsync.(*Mutex).lockSlow(0xc00a2a1800)\r\n\t/usr/local/go/src/sync/mutex.go:171 +0x165\r\nsync.(*Mutex).Lock(...)\r\n\t/usr/local/go/src/sync/mutex.go:90\r\ngithub.com/docker/docker/pkg/broadcaster.(*Unbuffered).Clean(0xc00a2a1800)\r\n\t/go/src/github.com/docker/docker/pkg/broadcaster/unbuffered.go:42 +0x3a\r\ngithub.com/docker/docker/container/stream.(*Config).CloseStreams(0xc009e59a40)\r\n\t/go/src/github.com/docker/docker/container/stream/streams.go:102 +0x105\r\ngithub.com/docker/docker/container.(*rio).Close(0xc00900a558)\r\n\t/go/src/github.com/docker/docker/container/container.go:806 +0x37\r\ngithub.com/docker/docker/vendor/github.com/containerd/containerd.(*task).Delete(0xc00107b540, {0x5557d11f8148, 0xc0097176e0}, {0x0, 0x0, 0x5557d265df40?})\r\n\t/go/src/github.com/docker/docker/vendor/github.com/containerd/containerd/task.go:328 +0x2ab\r\ngithub.com/docker/docker/libcontainerd/remote.(*task).Delete(0x5557d11f8110?, {0x5557d11f8148?, 0xc0097176e0?})\r\n\t/go/src/github.com/docker/docker/libcontainerd/remote/client.go:372 +0x32\r\ngithub.com/docker/docker/daemon.(*Daemon).handleContainerExit(0xc000fe2480, 0xc000614780, 0xc0058d93b0)\r\n\t/go/src/github.com/docker/docker/daemon/monitor.go:39 +0x13a\r\ngithub.com/docker/docker/daemon.(*Daemon).ProcessEvent(0xc000fe2480, {0xc009553e40, 0x40}, {0x5557d076f6ac, 0x4}, {{0xc009553e40, 0x40}, {0xc009553e80, 0x40}, 0x2b632b, ...})\r\n\t/go/src/github.com/docker/docker/daemon/monitor.go:166 +0x6cc\r\n```",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "1310876673",
+        "repo_full_name": "moby/moby",
+        "pr_number": 41828,
+        "pr_file": "container/container.go",
+        "discussion_id": "1288694825",
+        "commented_code": "@@ -803,7 +803,7 @@ type rio struct {\n func (i *rio) Close() error {\n \ti.IO.Close()\n \n-\treturn i.sc.CloseStreams()\n+\treturn i.sc.CloseStreams(context.Background())",
+        "comment_created_at": "2023-08-30T22:01:16+00:00",
+        "comment_author": "asterite3",
+        "comment_body": "You're right. However, my testing shows that it is even more complicated than that: during my testing `libcontainerd/remote.(*task).Delete()` calls `t.io.Wait()` [here](https://github.com/moby/moby/blob/4d67489/vendor/github.com/containerd/containerd/task.go#L339)\r\nthis is a call to [rio.Wait()](https://github.com/moby/moby/blob/4d674897f3748a28347f2233237dbfae7c18cdc1/container/container.go#L809)\r\nthis, in turn, calls `i.sc.Wait(context.Background())` - which hangs, probably because containerd-shim does not exit, probably because it waits for the receiver to read the data it sends (container's output that we do not read because attached reader is not reading). Maybe `rio.Wait()` should also accept a context and pass that to `i.sc.Wait()`",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "1313899535",
+        "repo_full_name": "moby/moby",
+        "pr_number": 41828,
+        "pr_file": "container/container.go",
+        "discussion_id": "1288694825",
+        "commented_code": "@@ -803,7 +803,7 @@ type rio struct {\n func (i *rio) Close() error {\n \ti.IO.Close()\n \n-\treturn i.sc.CloseStreams()\n+\treturn i.sc.CloseStreams(context.Background())",
+        "comment_created_at": "2023-09-02T16:37:21+00:00",
+        "comment_author": "asterite3",
+        "comment_body": "After some more thinking, I see the following ways to change `handleContainerExit` to fix this blocking:\r\n* move the deletion after waiting and closing IO, [like this](https://gist.github.com/asterite3/691d439187e11c6bfac4edf82e2c2f3e). This is the simplest fix and it seems to be in the spirit of containerd commit [fc535efe5845aa99f98b7fac58526b1b06c102ab](https://github.com/containerd/containerd/commit/fc535efe5845aa99f98b7fac58526b1b06c102ab) (see my other comment below for more details about that commit). This will give contanerd shim around 2 seconds to transfer the remaining container output to docker daemon.\r\n* A more conservative approach: call `tsk.Delete(ctx)` *before* closing the IO, but, instead of waiting indefinitely for that call to return, only wait for some time, and close IO streams then ( `tsk.Delete(ctx)`  can be called in a separate goroutine for that). This second option makes the code of `handleContainerExit` larger and more complicated, but in this case the code will behave closer to how it was before the fix\r\n \r\nAccording to my testing, both ways fix the problem\r\nI can't say I fully understand the implications of the first option because I'm not super familiar with Docker architecture, whether it will work OK in all cases. I myself did not find other consequences beside the descreased timeout for IO completion (timeouts of contexts passed to `StreamConfig.Wait(ctx)` and `c.Reset(ctx, false)` can, of course, be increased to mitigate that). It would be great to get someone else's opinion here",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "1313930848",
+        "repo_full_name": "moby/moby",
+        "pr_number": 41828,
+        "pr_file": "container/container.go",
+        "discussion_id": "1288694825",
+        "commented_code": "@@ -803,7 +803,7 @@ type rio struct {\n func (i *rio) Close() error {\n \ti.IO.Close()\n \n-\treturn i.sc.CloseStreams()\n+\treturn i.sc.CloseStreams(context.Background())",
+        "comment_created_at": "2023-09-02T18:01:34+00:00",
+        "comment_author": "asterite3",
+        "comment_body": "I have added a commit that implements the second, more conservative, approach. It uses a timeout of 3 seconds while waiting for `tsk.Delete(ctx)` before proceeding to closure of IO streams. If we set this timeout to 4 or more seconds, `docker kill` will start complaining that container did not exit in 10 seconds and that it sends a \"direct SIGKILL\". Maybe that's OK but is the reason I chose a 3-second time and not more.\r\n\r\n( In addition with a 2-second timeout passed to `StreamConfig.Wait`, dockerd will give around 5 seconds for container output to be transferred from containerd to readers)\r\n\r\nIt can be noted that there is a context with 30-second timeout passed to `tsk.Delete(ctx)` and we could wait for that to expire, but my experiments showed that, if that context is cancelled, `tsk.Delete(ctx)` fails and containerd shim is not deleted, it remains running without a child process (seemingly forever).",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "1313935478",
+        "repo_full_name": "moby/moby",
+        "pr_number": 41828,
+        "pr_file": "container/container.go",
+        "discussion_id": "1288694825",
+        "commented_code": "@@ -803,7 +803,7 @@ type rio struct {\n func (i *rio) Close() error {\n \ti.IO.Close()\n \n-\treturn i.sc.CloseStreams()\n+\treturn i.sc.CloseStreams(context.Background())",
+        "comment_created_at": "2023-09-02T18:17:11+00:00",
+        "comment_author": "asterite3",
+        "comment_body": "A different approach to fix this is to address the issue on containerd side. It is evident that, although `tsk.Delete` accepts a context, its cancellation is not fully respected and [`t.io.Wait()`](https://github.com/containerd/containerd/blob/2aeac9a/task.go#L337) may block forever. I'm not sure how the fix on containerd should be implemented though.\r\n\r\nInterface `cio.IO` does not support passing contexts to its method calls, so we would have to either update that interface or add a method `WaitContext` to `rio` that's not in that interface and test for that in `Delete` using a type assertion.\r\nAlso, if I'm not mistaken, if `ctx` passed to `Delete` is cancelled, an RPC call `t.client.TaskService().Delete` would fail. So maybe `Delete` should pass another context, with lesser timeout, to that waiting method.\r\n(And obviously this would require a PR to containerd and synchronizing the vendored version)",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "1289025834",
+    "pr_number": 41828,
+    "pr_file": "pkg/broadcaster/unbuffered.go",
+    "created_at": "2023-08-09T18:28:42+00:00",
+    "commented_code": "package broadcaster // import \"github.com/docker/docker/pkg/broadcaster\"\n \n import (\n+\t\"context\"\n \t\"io\"\n \t\"sync\"\n+\t\"sync/atomic\"\n )\n \n // Unbuffered accumulates multiple io.WriteCloser by stream.\n type Unbuffered struct {\n-\tmu      sync.Mutex\n-\twriters []io.WriteCloser\n+\twritersUpdateMu sync.Mutex\n+\twritersWriteMu  sync.Mutex\n+\twriters         *[]io.WriteCloser\n }\n \n // Add adds new io.WriteCloser.\n func (w *Unbuffered) Add(writer io.WriteCloser) {\n-\tw.mu.Lock()\n-\tw.writers = append(w.writers, writer)\n-\tw.mu.Unlock()\n+\tw.writersWriteMu.Lock()\n+\tw.writersUpdateMu.Lock()\n+\n+\tif w.writers == nil {\n+\t\tw.writers = new([]io.WriteCloser)\n+\t}\n+\t*w.writers = append(*w.writers, writer)\n+\n+\tw.writersUpdateMu.Unlock()\n+\tw.writersWriteMu.Unlock()\n }\n \n // Write writes bytes to all writers. Failed writers will be evicted during\n // this call.\n func (w *Unbuffered) Write(p []byte) (n int, err error) {\n-\tw.mu.Lock()\n+\tw.writersWriteMu.Lock()\n+\tdefer w.writersWriteMu.Unlock()\n+\n+\tw.writersUpdateMu.Lock()\n+\n+\t// make a copy of w.writers. Even if .CleanContext sets w.writers, this\n+\t// Write call will still use it's valid copy\n+\twriters := w.writers\n+\n+\t// release w.writersUpdateMu. This allows CleanContext to set w.writers\n+\t// to nil - but this Write call won't be affected by this, as it uses a copy\n+\t// of that pointer. We will also be able to safely iterate over *writers:\n+\t// clean methods never resize the slice (they only may set pointer to nil),\n+\t// and Add and Write require w.writersWriteMu, which we are still holding\n+\tw.writersUpdateMu.Unlock()\n+\n+\tif writers == nil {\n+\t\treturn\n+\t}\n+\n \tvar evict []int\n-\tfor i, sw := range w.writers {\n+\tfor i, sw := range *writers {\n \t\tif n, err := sw.Write(p); err != nil || n != len(p) {\n \t\t\t// On error, evict the writer\n \t\t\tevict = append(evict, i)\n \t\t}\n \t}\n+\n+\tw.writersUpdateMu.Lock()\n+\t// at this point w.writers might have already been set to nil, but we're\n+\t// not affected by this as we are using a copy\n \tfor n, i := range evict {\n-\t\tw.writers = append(w.writers[:i-n], w.writers[i-n+1:]...)\n+\t\t*writers = append((*writers)[:i-n], (*writers)[i-n+1:]...)\n \t}\n-\tw.mu.Unlock()\n+\tw.writersUpdateMu.Unlock()\n+\n \treturn len(p), nil\n }\n \n+func (w *Unbuffered) cleanUnlocked() {\n+\tif w.writers == nil {\n+\t\treturn\n+\t}\n+\tfor _, sw := range *w.writers {\n+\t\tsw.Close()\n+\t}\n+\tw.writers = nil\n+}\n+\n+func (w *Unbuffered) cleanWithWriteLock() {\n+\tw.writersUpdateMu.Lock()\n+\tw.cleanUnlocked()\n+\tw.writersUpdateMu.Unlock()\n+}\n+\n // Clean closes and removes all writers. Last non-eol-terminated part of data\n // will be saved.\n func (w *Unbuffered) Clean() error {\n-\tw.mu.Lock()\n-\tfor _, sw := range w.writers {\n-\t\tsw.Close()\n+\tw.writersWriteMu.Lock()\n+\n+\tw.cleanWithWriteLock()\n+\n+\tw.writersWriteMu.Unlock()\n+\treturn nil\n+}\n+\n+// CleanContext closes and removes all writers.\n+// CleanContext supports timeouts via the context to unblock and forcefully\n+// close the io streams. This function should only be used if all writers\n+// added to Unbuffered support concurrent calls to Close and Write: it will\n+// call Close while Write may be in progress in order to forcefully close\n+// writers\n+func (w *Unbuffered) CleanContext(ctx context.Context) error {\n+\t// there is essentially a race between normal cleaning (done while holding\n+\t// w.writersWriteMu) and forceful one - cleaningUnderway is used to tell\n+\t// who won the race and avoid double cleanup",
+    "repo_full_name": "moby/moby",
+    "discussion_comments": [
+      {
+        "comment_id": "1289025834",
+        "repo_full_name": "moby/moby",
+        "pr_number": 41828,
+        "pr_file": "pkg/broadcaster/unbuffered.go",
+        "discussion_id": "1289025834",
+        "commented_code": "@@ -1,49 +1,141 @@\n package broadcaster // import \"github.com/docker/docker/pkg/broadcaster\"\n \n import (\n+\t\"context\"\n \t\"io\"\n \t\"sync\"\n+\t\"sync/atomic\"\n )\n \n // Unbuffered accumulates multiple io.WriteCloser by stream.\n type Unbuffered struct {\n-\tmu      sync.Mutex\n-\twriters []io.WriteCloser\n+\twritersUpdateMu sync.Mutex\n+\twritersWriteMu  sync.Mutex\n+\twriters         *[]io.WriteCloser\n }\n \n // Add adds new io.WriteCloser.\n func (w *Unbuffered) Add(writer io.WriteCloser) {\n-\tw.mu.Lock()\n-\tw.writers = append(w.writers, writer)\n-\tw.mu.Unlock()\n+\tw.writersWriteMu.Lock()\n+\tw.writersUpdateMu.Lock()\n+\n+\tif w.writers == nil {\n+\t\tw.writers = new([]io.WriteCloser)\n+\t}\n+\t*w.writers = append(*w.writers, writer)\n+\n+\tw.writersUpdateMu.Unlock()\n+\tw.writersWriteMu.Unlock()\n }\n \n // Write writes bytes to all writers. Failed writers will be evicted during\n // this call.\n func (w *Unbuffered) Write(p []byte) (n int, err error) {\n-\tw.mu.Lock()\n+\tw.writersWriteMu.Lock()\n+\tdefer w.writersWriteMu.Unlock()\n+\n+\tw.writersUpdateMu.Lock()\n+\n+\t// make a copy of w.writers. Even if .CleanContext sets w.writers, this\n+\t// Write call will still use it's valid copy\n+\twriters := w.writers\n+\n+\t// release w.writersUpdateMu. This allows CleanContext to set w.writers\n+\t// to nil - but this Write call won't be affected by this, as it uses a copy\n+\t// of that pointer. We will also be able to safely iterate over *writers:\n+\t// clean methods never resize the slice (they only may set pointer to nil),\n+\t// and Add and Write require w.writersWriteMu, which we are still holding\n+\tw.writersUpdateMu.Unlock()\n+\n+\tif writers == nil {\n+\t\treturn\n+\t}\n+\n \tvar evict []int\n-\tfor i, sw := range w.writers {\n+\tfor i, sw := range *writers {\n \t\tif n, err := sw.Write(p); err != nil || n != len(p) {\n \t\t\t// On error, evict the writer\n \t\t\tevict = append(evict, i)\n \t\t}\n \t}\n+\n+\tw.writersUpdateMu.Lock()\n+\t// at this point w.writers might have already been set to nil, but we're\n+\t// not affected by this as we are using a copy\n \tfor n, i := range evict {\n-\t\tw.writers = append(w.writers[:i-n], w.writers[i-n+1:]...)\n+\t\t*writers = append((*writers)[:i-n], (*writers)[i-n+1:]...)\n \t}\n-\tw.mu.Unlock()\n+\tw.writersUpdateMu.Unlock()\n+\n \treturn len(p), nil\n }\n \n+func (w *Unbuffered) cleanUnlocked() {\n+\tif w.writers == nil {\n+\t\treturn\n+\t}\n+\tfor _, sw := range *w.writers {\n+\t\tsw.Close()\n+\t}\n+\tw.writers = nil\n+}\n+\n+func (w *Unbuffered) cleanWithWriteLock() {\n+\tw.writersUpdateMu.Lock()\n+\tw.cleanUnlocked()\n+\tw.writersUpdateMu.Unlock()\n+}\n+\n // Clean closes and removes all writers. Last non-eol-terminated part of data\n // will be saved.\n func (w *Unbuffered) Clean() error {\n-\tw.mu.Lock()\n-\tfor _, sw := range w.writers {\n-\t\tsw.Close()\n+\tw.writersWriteMu.Lock()\n+\n+\tw.cleanWithWriteLock()\n+\n+\tw.writersWriteMu.Unlock()\n+\treturn nil\n+}\n+\n+// CleanContext closes and removes all writers.\n+// CleanContext supports timeouts via the context to unblock and forcefully\n+// close the io streams. This function should only be used if all writers\n+// added to Unbuffered support concurrent calls to Close and Write: it will\n+// call Close while Write may be in progress in order to forcefully close\n+// writers\n+func (w *Unbuffered) CleanContext(ctx context.Context) error {\n+\t// there is essentially a race between normal cleaning (done while holding\n+\t// w.writersWriteMu) and forceful one - cleaningUnderway is used to tell\n+\t// who won the race and avoid double cleanup",
+        "comment_created_at": "2023-08-09T18:28:42+00:00",
+        "comment_author": "corhere",
+        "comment_body": "The implementation could be greatly simplified, eliminating the race, [if `w.writersWriteMu` was a 1-buffered `chan struct{}` instead of a classical mutex.](https://drive.google.com/file/d/1nPdvhB0PutEJzdCq5ms6UI58dp50fcAN/view)\r\n```go\r\nselect {\r\ncase <-w.writersWriteMu:\r\n\tdefer func() { w.writersWriteMu <- struct{}{} }()\r\ncase <-ctx.Done():\r\n}\r\nw.cleanWithWriteLock()\r\nreturn ctx.Err()\r\n```",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "1299403638",
+        "repo_full_name": "moby/moby",
+        "pr_number": 41828,
+        "pr_file": "pkg/broadcaster/unbuffered.go",
+        "discussion_id": "1289025834",
+        "commented_code": "@@ -1,49 +1,141 @@\n package broadcaster // import \"github.com/docker/docker/pkg/broadcaster\"\n \n import (\n+\t\"context\"\n \t\"io\"\n \t\"sync\"\n+\t\"sync/atomic\"\n )\n \n // Unbuffered accumulates multiple io.WriteCloser by stream.\n type Unbuffered struct {\n-\tmu      sync.Mutex\n-\twriters []io.WriteCloser\n+\twritersUpdateMu sync.Mutex\n+\twritersWriteMu  sync.Mutex\n+\twriters         *[]io.WriteCloser\n }\n \n // Add adds new io.WriteCloser.\n func (w *Unbuffered) Add(writer io.WriteCloser) {\n-\tw.mu.Lock()\n-\tw.writers = append(w.writers, writer)\n-\tw.mu.Unlock()\n+\tw.writersWriteMu.Lock()\n+\tw.writersUpdateMu.Lock()\n+\n+\tif w.writers == nil {\n+\t\tw.writers = new([]io.WriteCloser)\n+\t}\n+\t*w.writers = append(*w.writers, writer)\n+\n+\tw.writersUpdateMu.Unlock()\n+\tw.writersWriteMu.Unlock()\n }\n \n // Write writes bytes to all writers. Failed writers will be evicted during\n // this call.\n func (w *Unbuffered) Write(p []byte) (n int, err error) {\n-\tw.mu.Lock()\n+\tw.writersWriteMu.Lock()\n+\tdefer w.writersWriteMu.Unlock()\n+\n+\tw.writersUpdateMu.Lock()\n+\n+\t// make a copy of w.writers. Even if .CleanContext sets w.writers, this\n+\t// Write call will still use it's valid copy\n+\twriters := w.writers\n+\n+\t// release w.writersUpdateMu. This allows CleanContext to set w.writers\n+\t// to nil - but this Write call won't be affected by this, as it uses a copy\n+\t// of that pointer. We will also be able to safely iterate over *writers:\n+\t// clean methods never resize the slice (they only may set pointer to nil),\n+\t// and Add and Write require w.writersWriteMu, which we are still holding\n+\tw.writersUpdateMu.Unlock()\n+\n+\tif writers == nil {\n+\t\treturn\n+\t}\n+\n \tvar evict []int\n-\tfor i, sw := range w.writers {\n+\tfor i, sw := range *writers {\n \t\tif n, err := sw.Write(p); err != nil || n != len(p) {\n \t\t\t// On error, evict the writer\n \t\t\tevict = append(evict, i)\n \t\t}\n \t}\n+\n+\tw.writersUpdateMu.Lock()\n+\t// at this point w.writers might have already been set to nil, but we're\n+\t// not affected by this as we are using a copy\n \tfor n, i := range evict {\n-\t\tw.writers = append(w.writers[:i-n], w.writers[i-n+1:]...)\n+\t\t*writers = append((*writers)[:i-n], (*writers)[i-n+1:]...)\n \t}\n-\tw.mu.Unlock()\n+\tw.writersUpdateMu.Unlock()\n+\n \treturn len(p), nil\n }\n \n+func (w *Unbuffered) cleanUnlocked() {\n+\tif w.writers == nil {\n+\t\treturn\n+\t}\n+\tfor _, sw := range *w.writers {\n+\t\tsw.Close()\n+\t}\n+\tw.writers = nil\n+}\n+\n+func (w *Unbuffered) cleanWithWriteLock() {\n+\tw.writersUpdateMu.Lock()\n+\tw.cleanUnlocked()\n+\tw.writersUpdateMu.Unlock()\n+}\n+\n // Clean closes and removes all writers. Last non-eol-terminated part of data\n // will be saved.\n func (w *Unbuffered) Clean() error {\n-\tw.mu.Lock()\n-\tfor _, sw := range w.writers {\n-\t\tsw.Close()\n+\tw.writersWriteMu.Lock()\n+\n+\tw.cleanWithWriteLock()\n+\n+\tw.writersWriteMu.Unlock()\n+\treturn nil\n+}\n+\n+// CleanContext closes and removes all writers.\n+// CleanContext supports timeouts via the context to unblock and forcefully\n+// close the io streams. This function should only be used if all writers\n+// added to Unbuffered support concurrent calls to Close and Write: it will\n+// call Close while Write may be in progress in order to forcefully close\n+// writers\n+func (w *Unbuffered) CleanContext(ctx context.Context) error {\n+\t// there is essentially a race between normal cleaning (done while holding\n+\t// w.writersWriteMu) and forceful one - cleaningUnderway is used to tell\n+\t// who won the race and avoid double cleanup",
+        "comment_created_at": "2023-08-20T16:33:39+00:00",
+        "comment_author": "asterite3",
+        "comment_body": "Thanks for the idea! -)\r\n\r\nI'll look into this",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "1310891534",
+        "repo_full_name": "moby/moby",
+        "pr_number": 41828,
+        "pr_file": "pkg/broadcaster/unbuffered.go",
+        "discussion_id": "1289025834",
+        "commented_code": "@@ -1,49 +1,141 @@\n package broadcaster // import \"github.com/docker/docker/pkg/broadcaster\"\n \n import (\n+\t\"context\"\n \t\"io\"\n \t\"sync\"\n+\t\"sync/atomic\"\n )\n \n // Unbuffered accumulates multiple io.WriteCloser by stream.\n type Unbuffered struct {\n-\tmu      sync.Mutex\n-\twriters []io.WriteCloser\n+\twritersUpdateMu sync.Mutex\n+\twritersWriteMu  sync.Mutex\n+\twriters         *[]io.WriteCloser\n }\n \n // Add adds new io.WriteCloser.\n func (w *Unbuffered) Add(writer io.WriteCloser) {\n-\tw.mu.Lock()\n-\tw.writers = append(w.writers, writer)\n-\tw.mu.Unlock()\n+\tw.writersWriteMu.Lock()\n+\tw.writersUpdateMu.Lock()\n+\n+\tif w.writers == nil {\n+\t\tw.writers = new([]io.WriteCloser)\n+\t}\n+\t*w.writers = append(*w.writers, writer)\n+\n+\tw.writersUpdateMu.Unlock()\n+\tw.writersWriteMu.Unlock()\n }\n \n // Write writes bytes to all writers. Failed writers will be evicted during\n // this call.\n func (w *Unbuffered) Write(p []byte) (n int, err error) {\n-\tw.mu.Lock()\n+\tw.writersWriteMu.Lock()\n+\tdefer w.writersWriteMu.Unlock()\n+\n+\tw.writersUpdateMu.Lock()\n+\n+\t// make a copy of w.writers. Even if .CleanContext sets w.writers, this\n+\t// Write call will still use it's valid copy\n+\twriters := w.writers\n+\n+\t// release w.writersUpdateMu. This allows CleanContext to set w.writers\n+\t// to nil - but this Write call won't be affected by this, as it uses a copy\n+\t// of that pointer. We will also be able to safely iterate over *writers:\n+\t// clean methods never resize the slice (they only may set pointer to nil),\n+\t// and Add and Write require w.writersWriteMu, which we are still holding\n+\tw.writersUpdateMu.Unlock()\n+\n+\tif writers == nil {\n+\t\treturn\n+\t}\n+\n \tvar evict []int\n-\tfor i, sw := range w.writers {\n+\tfor i, sw := range *writers {\n \t\tif n, err := sw.Write(p); err != nil || n != len(p) {\n \t\t\t// On error, evict the writer\n \t\t\tevict = append(evict, i)\n \t\t}\n \t}\n+\n+\tw.writersUpdateMu.Lock()\n+\t// at this point w.writers might have already been set to nil, but we're\n+\t// not affected by this as we are using a copy\n \tfor n, i := range evict {\n-\t\tw.writers = append(w.writers[:i-n], w.writers[i-n+1:]...)\n+\t\t*writers = append((*writers)[:i-n], (*writers)[i-n+1:]...)\n \t}\n-\tw.mu.Unlock()\n+\tw.writersUpdateMu.Unlock()\n+\n \treturn len(p), nil\n }\n \n+func (w *Unbuffered) cleanUnlocked() {\n+\tif w.writers == nil {\n+\t\treturn\n+\t}\n+\tfor _, sw := range *w.writers {\n+\t\tsw.Close()\n+\t}\n+\tw.writers = nil\n+}\n+\n+func (w *Unbuffered) cleanWithWriteLock() {\n+\tw.writersUpdateMu.Lock()\n+\tw.cleanUnlocked()\n+\tw.writersUpdateMu.Unlock()\n+}\n+\n // Clean closes and removes all writers. Last non-eol-terminated part of data\n // will be saved.\n func (w *Unbuffered) Clean() error {\n-\tw.mu.Lock()\n-\tfor _, sw := range w.writers {\n-\t\tsw.Close()\n+\tw.writersWriteMu.Lock()\n+\n+\tw.cleanWithWriteLock()\n+\n+\tw.writersWriteMu.Unlock()\n+\treturn nil\n+}\n+\n+// CleanContext closes and removes all writers.\n+// CleanContext supports timeouts via the context to unblock and forcefully\n+// close the io streams. This function should only be used if all writers\n+// added to Unbuffered support concurrent calls to Close and Write: it will\n+// call Close while Write may be in progress in order to forcefully close\n+// writers\n+func (w *Unbuffered) CleanContext(ctx context.Context) error {\n+\t// there is essentially a race between normal cleaning (done while holding\n+\t// w.writersWriteMu) and forceful one - cleaningUnderway is used to tell\n+\t// who won the race and avoid double cleanup",
+        "comment_created_at": "2023-08-30T22:19:28+00:00",
+        "comment_author": "asterite3",
+        "comment_body": "@corhere I have tried this idea. `CleanContext` indeed looks much better after this change. However, there is an issue here - unlike a mutex, a channel requires initialization: it should be created with `make()`. `broadcaster.Unbuffered` does not currently have a constructor, so we have 2 options here:\r\n* create `w.writersWriteMu` channel on demand. This will create a new race condition - a race for the `w.writersWriteMu` field itself. For example, if two goroutines call `.Add()` on a fresh `Unbuffered` instance at the same time, there will be a race in assignment of the created `w.writersWriteMu`. So, we will need an additional lock that protects this field. An implementation with this additional lock can look like this https://gist.github.com/asterite3/eb938f97f58a02a14916cebfaa174373 (this is not well tested yet, but I think it would more-or-less like this)\r\n* add a constructor function `NewUnbuffered` to `broadcaster` package. Then, all users of this package should be updated to start using this function. I am not entirely sure how hard is that. On the one hand, in moby repository it seems that there is only one place where `Unbuffered` is created: `container/stream/streams.go`. On the other hand, this is a public package and other users may exist (although by looking at [godoc](https://pkg.go.dev/github.com/docker/docker/pkg/broadcaster?tab=importedby) it seems only forks of moby are using it). Are there any guarantees about the stability of packages in `pkg/`? If adding a (mandatory) constructor function is OK, it seems a better option.\r\n\r\n@laurazard what do you think ?",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "1316100012",
+        "repo_full_name": "moby/moby",
+        "pr_number": 41828,
+        "pr_file": "pkg/broadcaster/unbuffered.go",
+        "discussion_id": "1289025834",
+        "commented_code": "@@ -1,49 +1,141 @@\n package broadcaster // import \"github.com/docker/docker/pkg/broadcaster\"\n \n import (\n+\t\"context\"\n \t\"io\"\n \t\"sync\"\n+\t\"sync/atomic\"\n )\n \n // Unbuffered accumulates multiple io.WriteCloser by stream.\n type Unbuffered struct {\n-\tmu      sync.Mutex\n-\twriters []io.WriteCloser\n+\twritersUpdateMu sync.Mutex\n+\twritersWriteMu  sync.Mutex\n+\twriters         *[]io.WriteCloser\n }\n \n // Add adds new io.WriteCloser.\n func (w *Unbuffered) Add(writer io.WriteCloser) {\n-\tw.mu.Lock()\n-\tw.writers = append(w.writers, writer)\n-\tw.mu.Unlock()\n+\tw.writersWriteMu.Lock()\n+\tw.writersUpdateMu.Lock()\n+\n+\tif w.writers == nil {\n+\t\tw.writers = new([]io.WriteCloser)\n+\t}\n+\t*w.writers = append(*w.writers, writer)\n+\n+\tw.writersUpdateMu.Unlock()\n+\tw.writersWriteMu.Unlock()\n }\n \n // Write writes bytes to all writers. Failed writers will be evicted during\n // this call.\n func (w *Unbuffered) Write(p []byte) (n int, err error) {\n-\tw.mu.Lock()\n+\tw.writersWriteMu.Lock()\n+\tdefer w.writersWriteMu.Unlock()\n+\n+\tw.writersUpdateMu.Lock()\n+\n+\t// make a copy of w.writers. Even if .CleanContext sets w.writers, this\n+\t// Write call will still use it's valid copy\n+\twriters := w.writers\n+\n+\t// release w.writersUpdateMu. This allows CleanContext to set w.writers\n+\t// to nil - but this Write call won't be affected by this, as it uses a copy\n+\t// of that pointer. We will also be able to safely iterate over *writers:\n+\t// clean methods never resize the slice (they only may set pointer to nil),\n+\t// and Add and Write require w.writersWriteMu, which we are still holding\n+\tw.writersUpdateMu.Unlock()\n+\n+\tif writers == nil {\n+\t\treturn\n+\t}\n+\n \tvar evict []int\n-\tfor i, sw := range w.writers {\n+\tfor i, sw := range *writers {\n \t\tif n, err := sw.Write(p); err != nil || n != len(p) {\n \t\t\t// On error, evict the writer\n \t\t\tevict = append(evict, i)\n \t\t}\n \t}\n+\n+\tw.writersUpdateMu.Lock()\n+\t// at this point w.writers might have already been set to nil, but we're\n+\t// not affected by this as we are using a copy\n \tfor n, i := range evict {\n-\t\tw.writers = append(w.writers[:i-n], w.writers[i-n+1:]...)\n+\t\t*writers = append((*writers)[:i-n], (*writers)[i-n+1:]...)\n \t}\n-\tw.mu.Unlock()\n+\tw.writersUpdateMu.Unlock()\n+\n \treturn len(p), nil\n }\n \n+func (w *Unbuffered) cleanUnlocked() {\n+\tif w.writers == nil {\n+\t\treturn\n+\t}\n+\tfor _, sw := range *w.writers {\n+\t\tsw.Close()\n+\t}\n+\tw.writers = nil\n+}\n+\n+func (w *Unbuffered) cleanWithWriteLock() {\n+\tw.writersUpdateMu.Lock()\n+\tw.cleanUnlocked()\n+\tw.writersUpdateMu.Unlock()\n+}\n+\n // Clean closes and removes all writers. Last non-eol-terminated part of data\n // will be saved.\n func (w *Unbuffered) Clean() error {\n-\tw.mu.Lock()\n-\tfor _, sw := range w.writers {\n-\t\tsw.Close()\n+\tw.writersWriteMu.Lock()\n+\n+\tw.cleanWithWriteLock()\n+\n+\tw.writersWriteMu.Unlock()\n+\treturn nil\n+}\n+\n+// CleanContext closes and removes all writers.\n+// CleanContext supports timeouts via the context to unblock and forcefully\n+// close the io streams. This function should only be used if all writers\n+// added to Unbuffered support concurrent calls to Close and Write: it will\n+// call Close while Write may be in progress in order to forcefully close\n+// writers\n+func (w *Unbuffered) CleanContext(ctx context.Context) error {\n+\t// there is essentially a race between normal cleaning (done while holding\n+\t// w.writersWriteMu) and forceful one - cleaningUnderway is used to tell\n+\t// who won the race and avoid double cleanup",
+        "comment_created_at": "2023-09-05T15:52:56+00:00",
+        "comment_author": "corhere",
+        "comment_body": "The lack of a constructor is a bit of a problem, certainly. Changing `broadcaster.Unbuffered` to need a mandatory constructor would be a breaking API change, which we shouldn't be doing in `github.com/docker/docker/pkg/...` (read: until we migrate to Go modules and finally can use versioned package paths)\r\n\r\nLuckily, the standard library provides [`sync.Once`](https://pkg.go.dev/sync#Once) which makes it easy to create the channel on demand, race-free.",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "1316250047",
+        "repo_full_name": "moby/moby",
+        "pr_number": 41828,
+        "pr_file": "pkg/broadcaster/unbuffered.go",
+        "discussion_id": "1289025834",
+        "commented_code": "@@ -1,49 +1,141 @@\n package broadcaster // import \"github.com/docker/docker/pkg/broadcaster\"\n \n import (\n+\t\"context\"\n \t\"io\"\n \t\"sync\"\n+\t\"sync/atomic\"\n )\n \n // Unbuffered accumulates multiple io.WriteCloser by stream.\n type Unbuffered struct {\n-\tmu      sync.Mutex\n-\twriters []io.WriteCloser\n+\twritersUpdateMu sync.Mutex\n+\twritersWriteMu  sync.Mutex\n+\twriters         *[]io.WriteCloser\n }\n \n // Add adds new io.WriteCloser.\n func (w *Unbuffered) Add(writer io.WriteCloser) {\n-\tw.mu.Lock()\n-\tw.writers = append(w.writers, writer)\n-\tw.mu.Unlock()\n+\tw.writersWriteMu.Lock()\n+\tw.writersUpdateMu.Lock()\n+\n+\tif w.writers == nil {\n+\t\tw.writers = new([]io.WriteCloser)\n+\t}\n+\t*w.writers = append(*w.writers, writer)\n+\n+\tw.writersUpdateMu.Unlock()\n+\tw.writersWriteMu.Unlock()\n }\n \n // Write writes bytes to all writers. Failed writers will be evicted during\n // this call.\n func (w *Unbuffered) Write(p []byte) (n int, err error) {\n-\tw.mu.Lock()\n+\tw.writersWriteMu.Lock()\n+\tdefer w.writersWriteMu.Unlock()\n+\n+\tw.writersUpdateMu.Lock()\n+\n+\t// make a copy of w.writers. Even if .CleanContext sets w.writers, this\n+\t// Write call will still use it's valid copy\n+\twriters := w.writers\n+\n+\t// release w.writersUpdateMu. This allows CleanContext to set w.writers\n+\t// to nil - but this Write call won't be affected by this, as it uses a copy\n+\t// of that pointer. We will also be able to safely iterate over *writers:\n+\t// clean methods never resize the slice (they only may set pointer to nil),\n+\t// and Add and Write require w.writersWriteMu, which we are still holding\n+\tw.writersUpdateMu.Unlock()\n+\n+\tif writers == nil {\n+\t\treturn\n+\t}\n+\n \tvar evict []int\n-\tfor i, sw := range w.writers {\n+\tfor i, sw := range *writers {\n \t\tif n, err := sw.Write(p); err != nil || n != len(p) {\n \t\t\t// On error, evict the writer\n \t\t\tevict = append(evict, i)\n \t\t}\n \t}\n+\n+\tw.writersUpdateMu.Lock()\n+\t// at this point w.writers might have already been set to nil, but we're\n+\t// not affected by this as we are using a copy\n \tfor n, i := range evict {\n-\t\tw.writers = append(w.writers[:i-n], w.writers[i-n+1:]...)\n+\t\t*writers = append((*writers)[:i-n], (*writers)[i-n+1:]...)\n \t}\n-\tw.mu.Unlock()\n+\tw.writersUpdateMu.Unlock()\n+\n \treturn len(p), nil\n }\n \n+func (w *Unbuffered) cleanUnlocked() {\n+\tif w.writers == nil {\n+\t\treturn\n+\t}\n+\tfor _, sw := range *w.writers {\n+\t\tsw.Close()\n+\t}\n+\tw.writers = nil\n+}\n+\n+func (w *Unbuffered) cleanWithWriteLock() {\n+\tw.writersUpdateMu.Lock()\n+\tw.cleanUnlocked()\n+\tw.writersUpdateMu.Unlock()\n+}\n+\n // Clean closes and removes all writers. Last non-eol-terminated part of data\n // will be saved.\n func (w *Unbuffered) Clean() error {\n-\tw.mu.Lock()\n-\tfor _, sw := range w.writers {\n-\t\tsw.Close()\n+\tw.writersWriteMu.Lock()\n+\n+\tw.cleanWithWriteLock()\n+\n+\tw.writersWriteMu.Unlock()\n+\treturn nil\n+}\n+\n+// CleanContext closes and removes all writers.\n+// CleanContext supports timeouts via the context to unblock and forcefully\n+// close the io streams. This function should only be used if all writers\n+// added to Unbuffered support concurrent calls to Close and Write: it will\n+// call Close while Write may be in progress in order to forcefully close\n+// writers\n+func (w *Unbuffered) CleanContext(ctx context.Context) error {\n+\t// there is essentially a race between normal cleaning (done while holding\n+\t// w.writersWriteMu) and forceful one - cleaningUnderway is used to tell\n+\t// who won the race and avoid double cleanup",
+        "comment_created_at": "2023-09-05T18:25:32+00:00",
+        "comment_author": "asterite3",
+        "comment_body": "You're right, `sync.Once` can be used instead of an additional lock (`writersWriteMuMu` in my implementation). And on-demand initialization will look much simpler then.",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "1316257227",
+        "repo_full_name": "moby/moby",
+        "pr_number": 41828,
+        "pr_file": "pkg/broadcaster/unbuffered.go",
+        "discussion_id": "1289025834",
+        "commented_code": "@@ -1,49 +1,141 @@\n package broadcaster // import \"github.com/docker/docker/pkg/broadcaster\"\n \n import (\n+\t\"context\"\n \t\"io\"\n \t\"sync\"\n+\t\"sync/atomic\"\n )\n \n // Unbuffered accumulates multiple io.WriteCloser by stream.\n type Unbuffered struct {\n-\tmu      sync.Mutex\n-\twriters []io.WriteCloser\n+\twritersUpdateMu sync.Mutex\n+\twritersWriteMu  sync.Mutex\n+\twriters         *[]io.WriteCloser\n }\n \n // Add adds new io.WriteCloser.\n func (w *Unbuffered) Add(writer io.WriteCloser) {\n-\tw.mu.Lock()\n-\tw.writers = append(w.writers, writer)\n-\tw.mu.Unlock()\n+\tw.writersWriteMu.Lock()\n+\tw.writersUpdateMu.Lock()\n+\n+\tif w.writers == nil {\n+\t\tw.writers = new([]io.WriteCloser)\n+\t}\n+\t*w.writers = append(*w.writers, writer)\n+\n+\tw.writersUpdateMu.Unlock()\n+\tw.writersWriteMu.Unlock()\n }\n \n // Write writes bytes to all writers. Failed writers will be evicted during\n // this call.\n func (w *Unbuffered) Write(p []byte) (n int, err error) {\n-\tw.mu.Lock()\n+\tw.writersWriteMu.Lock()\n+\tdefer w.writersWriteMu.Unlock()\n+\n+\tw.writersUpdateMu.Lock()\n+\n+\t// make a copy of w.writers. Even if .CleanContext sets w.writers, this\n+\t// Write call will still use it's valid copy\n+\twriters := w.writers\n+\n+\t// release w.writersUpdateMu. This allows CleanContext to set w.writers\n+\t// to nil - but this Write call won't be affected by this, as it uses a copy\n+\t// of that pointer. We will also be able to safely iterate over *writers:\n+\t// clean methods never resize the slice (they only may set pointer to nil),\n+\t// and Add and Write require w.writersWriteMu, which we are still holding\n+\tw.writersUpdateMu.Unlock()\n+\n+\tif writers == nil {\n+\t\treturn\n+\t}\n+\n \tvar evict []int\n-\tfor i, sw := range w.writers {\n+\tfor i, sw := range *writers {\n \t\tif n, err := sw.Write(p); err != nil || n != len(p) {\n \t\t\t// On error, evict the writer\n \t\t\tevict = append(evict, i)\n \t\t}\n \t}\n+\n+\tw.writersUpdateMu.Lock()\n+\t// at this point w.writers might have already been set to nil, but we're\n+\t// not affected by this as we are using a copy\n \tfor n, i := range evict {\n-\t\tw.writers = append(w.writers[:i-n], w.writers[i-n+1:]...)\n+\t\t*writers = append((*writers)[:i-n], (*writers)[i-n+1:]...)\n \t}\n-\tw.mu.Unlock()\n+\tw.writersUpdateMu.Unlock()\n+\n \treturn len(p), nil\n }\n \n+func (w *Unbuffered) cleanUnlocked() {\n+\tif w.writers == nil {\n+\t\treturn\n+\t}\n+\tfor _, sw := range *w.writers {\n+\t\tsw.Close()\n+\t}\n+\tw.writers = nil\n+}\n+\n+func (w *Unbuffered) cleanWithWriteLock() {\n+\tw.writersUpdateMu.Lock()\n+\tw.cleanUnlocked()\n+\tw.writersUpdateMu.Unlock()\n+}\n+\n // Clean closes and removes all writers. Last non-eol-terminated part of data\n // will be saved.\n func (w *Unbuffered) Clean() error {\n-\tw.mu.Lock()\n-\tfor _, sw := range w.writers {\n-\t\tsw.Close()\n+\tw.writersWriteMu.Lock()\n+\n+\tw.cleanWithWriteLock()\n+\n+\tw.writersWriteMu.Unlock()\n+\treturn nil\n+}\n+\n+// CleanContext closes and removes all writers.\n+// CleanContext supports timeouts via the context to unblock and forcefully\n+// close the io streams. This function should only be used if all writers\n+// added to Unbuffered support concurrent calls to Close and Write: it will\n+// call Close while Write may be in progress in order to forcefully close\n+// writers\n+func (w *Unbuffered) CleanContext(ctx context.Context) error {\n+\t// there is essentially a race between normal cleaning (done while holding\n+\t// w.writersWriteMu) and forceful one - cleaningUnderway is used to tell\n+\t// who won the race and avoid double cleanup",
+        "comment_created_at": "2023-09-05T18:32:54+00:00",
+        "comment_author": "asterite3",
+        "comment_body": "Is this an implementation variant we want to proceed with?\r\nI have switched to it in this PR.\r\n\r\n(~~The previuos implementation that does not require an extra `sync.Once` but where `CleanContext` is complicated and uses atomics is [left here](https://gist.github.com/asterite3/069b11ee1d41ecbe9e926593c1aa30b1) just in case~~ - in this original implementation `CleanContext` could return before cleanup is done, which is bad. So it's better to disregard this option. A better variant that lacks this issue is mentioned in the next comment)",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "1316318942",
+        "repo_full_name": "moby/moby",
+        "pr_number": 41828,
+        "pr_file": "pkg/broadcaster/unbuffered.go",
+        "discussion_id": "1289025834",
+        "commented_code": "@@ -1,49 +1,141 @@\n package broadcaster // import \"github.com/docker/docker/pkg/broadcaster\"\n \n import (\n+\t\"context\"\n \t\"io\"\n \t\"sync\"\n+\t\"sync/atomic\"\n )\n \n // Unbuffered accumulates multiple io.WriteCloser by stream.\n type Unbuffered struct {\n-\tmu      sync.Mutex\n-\twriters []io.WriteCloser\n+\twritersUpdateMu sync.Mutex\n+\twritersWriteMu  sync.Mutex\n+\twriters         *[]io.WriteCloser\n }\n \n // Add adds new io.WriteCloser.\n func (w *Unbuffered) Add(writer io.WriteCloser) {\n-\tw.mu.Lock()\n-\tw.writers = append(w.writers, writer)\n-\tw.mu.Unlock()\n+\tw.writersWriteMu.Lock()\n+\tw.writersUpdateMu.Lock()\n+\n+\tif w.writers == nil {\n+\t\tw.writers = new([]io.WriteCloser)\n+\t}\n+\t*w.writers = append(*w.writers, writer)\n+\n+\tw.writersUpdateMu.Unlock()\n+\tw.writersWriteMu.Unlock()\n }\n \n // Write writes bytes to all writers. Failed writers will be evicted during\n // this call.\n func (w *Unbuffered) Write(p []byte) (n int, err error) {\n-\tw.mu.Lock()\n+\tw.writersWriteMu.Lock()\n+\tdefer w.writersWriteMu.Unlock()\n+\n+\tw.writersUpdateMu.Lock()\n+\n+\t// make a copy of w.writers. Even if .CleanContext sets w.writers, this\n+\t// Write call will still use it's valid copy\n+\twriters := w.writers\n+\n+\t// release w.writersUpdateMu. This allows CleanContext to set w.writers\n+\t// to nil - but this Write call won't be affected by this, as it uses a copy\n+\t// of that pointer. We will also be able to safely iterate over *writers:\n+\t// clean methods never resize the slice (they only may set pointer to nil),\n+\t// and Add and Write require w.writersWriteMu, which we are still holding\n+\tw.writersUpdateMu.Unlock()\n+\n+\tif writers == nil {\n+\t\treturn\n+\t}\n+\n \tvar evict []int\n-\tfor i, sw := range w.writers {\n+\tfor i, sw := range *writers {\n \t\tif n, err := sw.Write(p); err != nil || n != len(p) {\n \t\t\t// On error, evict the writer\n \t\t\tevict = append(evict, i)\n \t\t}\n \t}\n+\n+\tw.writersUpdateMu.Lock()\n+\t// at this point w.writers might have already been set to nil, but we're\n+\t// not affected by this as we are using a copy\n \tfor n, i := range evict {\n-\t\tw.writers = append(w.writers[:i-n], w.writers[i-n+1:]...)\n+\t\t*writers = append((*writers)[:i-n], (*writers)[i-n+1:]...)\n \t}\n-\tw.mu.Unlock()\n+\tw.writersUpdateMu.Unlock()\n+\n \treturn len(p), nil\n }\n \n+func (w *Unbuffered) cleanUnlocked() {\n+\tif w.writers == nil {\n+\t\treturn\n+\t}\n+\tfor _, sw := range *w.writers {\n+\t\tsw.Close()\n+\t}\n+\tw.writers = nil\n+}\n+\n+func (w *Unbuffered) cleanWithWriteLock() {\n+\tw.writersUpdateMu.Lock()\n+\tw.cleanUnlocked()\n+\tw.writersUpdateMu.Unlock()\n+}\n+\n // Clean closes and removes all writers. Last non-eol-terminated part of data\n // will be saved.\n func (w *Unbuffered) Clean() error {\n-\tw.mu.Lock()\n-\tfor _, sw := range w.writers {\n-\t\tsw.Close()\n+\tw.writersWriteMu.Lock()\n+\n+\tw.cleanWithWriteLock()\n+\n+\tw.writersWriteMu.Unlock()\n+\treturn nil\n+}\n+\n+// CleanContext closes and removes all writers.\n+// CleanContext supports timeouts via the context to unblock and forcefully\n+// close the io streams. This function should only be used if all writers\n+// added to Unbuffered support concurrent calls to Close and Write: it will\n+// call Close while Write may be in progress in order to forcefully close\n+// writers\n+func (w *Unbuffered) CleanContext(ctx context.Context) error {\n+\t// there is essentially a race between normal cleaning (done while holding\n+\t// w.writersWriteMu) and forceful one - cleaningUnderway is used to tell\n+\t// who won the race and avoid double cleanup",
+        "comment_created_at": "2023-09-05T19:37:17+00:00",
+        "comment_author": "asterite3",
+        "comment_body": "Btw, `sync.Once` can also be used to simplify `CleanContext` in variant where `writersWriteMu` is a regular `sync.Mutex`: it can [look like this](https://gist.github.com/asterite3/44a3c6ab93b43888e0ba8c2142ce5d02#file-unbuffered-go-L105). Also, as far as I understand, after this change `CleanContext` is not just simpler, the semantics are changed so that `CleanContext` never returns until `w.cleanWithWriteLock` is done - which is a right thing I guess. And in my initial implementation `CleanContext` could return before `w.cleanWithWriteLock` returned (i. e. before cleanup is done), which seems to be a bug.",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "1322388217",
+        "repo_full_name": "moby/moby",
+        "pr_number": 41828,
+        "pr_file": "pkg/broadcaster/unbuffered.go",
+        "discussion_id": "1289025834",
+        "commented_code": "@@ -1,49 +1,141 @@\n package broadcaster // import \"github.com/docker/docker/pkg/broadcaster\"\n \n import (\n+\t\"context\"\n \t\"io\"\n \t\"sync\"\n+\t\"sync/atomic\"\n )\n \n // Unbuffered accumulates multiple io.WriteCloser by stream.\n type Unbuffered struct {\n-\tmu      sync.Mutex\n-\twriters []io.WriteCloser\n+\twritersUpdateMu sync.Mutex\n+\twritersWriteMu  sync.Mutex\n+\twriters         *[]io.WriteCloser\n }\n \n // Add adds new io.WriteCloser.\n func (w *Unbuffered) Add(writer io.WriteCloser) {\n-\tw.mu.Lock()\n-\tw.writers = append(w.writers, writer)\n-\tw.mu.Unlock()\n+\tw.writersWriteMu.Lock()\n+\tw.writersUpdateMu.Lock()\n+\n+\tif w.writers == nil {\n+\t\tw.writers = new([]io.WriteCloser)\n+\t}\n+\t*w.writers = append(*w.writers, writer)\n+\n+\tw.writersUpdateMu.Unlock()\n+\tw.writersWriteMu.Unlock()\n }\n \n // Write writes bytes to all writers. Failed writers will be evicted during\n // this call.\n func (w *Unbuffered) Write(p []byte) (n int, err error) {\n-\tw.mu.Lock()\n+\tw.writersWriteMu.Lock()\n+\tdefer w.writersWriteMu.Unlock()\n+\n+\tw.writersUpdateMu.Lock()\n+\n+\t// make a copy of w.writers. Even if .CleanContext sets w.writers, this\n+\t// Write call will still use it's valid copy\n+\twriters := w.writers\n+\n+\t// release w.writersUpdateMu. This allows CleanContext to set w.writers\n+\t// to nil - but this Write call won't be affected by this, as it uses a copy\n+\t// of that pointer. We will also be able to safely iterate over *writers:\n+\t// clean methods never resize the slice (they only may set pointer to nil),\n+\t// and Add and Write require w.writersWriteMu, which we are still holding\n+\tw.writersUpdateMu.Unlock()\n+\n+\tif writers == nil {\n+\t\treturn\n+\t}\n+\n \tvar evict []int\n-\tfor i, sw := range w.writers {\n+\tfor i, sw := range *writers {\n \t\tif n, err := sw.Write(p); err != nil || n != len(p) {\n \t\t\t// On error, evict the writer\n \t\t\tevict = append(evict, i)\n \t\t}\n \t}\n+\n+\tw.writersUpdateMu.Lock()\n+\t// at this point w.writers might have already been set to nil, but we're\n+\t// not affected by this as we are using a copy\n \tfor n, i := range evict {\n-\t\tw.writers = append(w.writers[:i-n], w.writers[i-n+1:]...)\n+\t\t*writers = append((*writers)[:i-n], (*writers)[i-n+1:]...)\n \t}\n-\tw.mu.Unlock()\n+\tw.writersUpdateMu.Unlock()\n+\n \treturn len(p), nil\n }\n \n+func (w *Unbuffered) cleanUnlocked() {\n+\tif w.writers == nil {\n+\t\treturn\n+\t}\n+\tfor _, sw := range *w.writers {\n+\t\tsw.Close()\n+\t}\n+\tw.writers = nil\n+}\n+\n+func (w *Unbuffered) cleanWithWriteLock() {\n+\tw.writersUpdateMu.Lock()\n+\tw.cleanUnlocked()\n+\tw.writersUpdateMu.Unlock()\n+}\n+\n // Clean closes and removes all writers. Last non-eol-terminated part of data\n // will be saved.\n func (w *Unbuffered) Clean() error {\n-\tw.mu.Lock()\n-\tfor _, sw := range w.writers {\n-\t\tsw.Close()\n+\tw.writersWriteMu.Lock()\n+\n+\tw.cleanWithWriteLock()\n+\n+\tw.writersWriteMu.Unlock()\n+\treturn nil\n+}\n+\n+// CleanContext closes and removes all writers.\n+// CleanContext supports timeouts via the context to unblock and forcefully\n+// close the io streams. This function should only be used if all writers\n+// added to Unbuffered support concurrent calls to Close and Write: it will\n+// call Close while Write may be in progress in order to forcefully close\n+// writers\n+func (w *Unbuffered) CleanContext(ctx context.Context) error {\n+\t// there is essentially a race between normal cleaning (done while holding\n+\t// w.writersWriteMu) and forceful one - cleaningUnderway is used to tell\n+\t// who won the race and avoid double cleanup",
+        "comment_created_at": "2023-09-12T05:00:17+00:00",
+        "comment_author": "laurazard",
+        "comment_body": "Sorry, have been out on leave for a while will take a look. Generally, re:\r\n> Is this an implementation variant we want to proceed with?\r\n\r\nI think the answer is yes, since it seems both cleaner and more correct. I'll try to review it soon :)",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "1323147896",
+        "repo_full_name": "moby/moby",
+        "pr_number": 41828,
+        "pr_file": "pkg/broadcaster/unbuffered.go",
+        "discussion_id": "1289025834",
+        "commented_code": "@@ -1,49 +1,141 @@\n package broadcaster // import \"github.com/docker/docker/pkg/broadcaster\"\n \n import (\n+\t\"context\"\n \t\"io\"\n \t\"sync\"\n+\t\"sync/atomic\"\n )\n \n // Unbuffered accumulates multiple io.WriteCloser by stream.\n type Unbuffered struct {\n-\tmu      sync.Mutex\n-\twriters []io.WriteCloser\n+\twritersUpdateMu sync.Mutex\n+\twritersWriteMu  sync.Mutex\n+\twriters         *[]io.WriteCloser\n }\n \n // Add adds new io.WriteCloser.\n func (w *Unbuffered) Add(writer io.WriteCloser) {\n-\tw.mu.Lock()\n-\tw.writers = append(w.writers, writer)\n-\tw.mu.Unlock()\n+\tw.writersWriteMu.Lock()\n+\tw.writersUpdateMu.Lock()\n+\n+\tif w.writers == nil {\n+\t\tw.writers = new([]io.WriteCloser)\n+\t}\n+\t*w.writers = append(*w.writers, writer)\n+\n+\tw.writersUpdateMu.Unlock()\n+\tw.writersWriteMu.Unlock()\n }\n \n // Write writes bytes to all writers. Failed writers will be evicted during\n // this call.\n func (w *Unbuffered) Write(p []byte) (n int, err error) {\n-\tw.mu.Lock()\n+\tw.writersWriteMu.Lock()\n+\tdefer w.writersWriteMu.Unlock()\n+\n+\tw.writersUpdateMu.Lock()\n+\n+\t// make a copy of w.writers. Even if .CleanContext sets w.writers, this\n+\t// Write call will still use it's valid copy\n+\twriters := w.writers\n+\n+\t// release w.writersUpdateMu. This allows CleanContext to set w.writers\n+\t// to nil - but this Write call won't be affected by this, as it uses a copy\n+\t// of that pointer. We will also be able to safely iterate over *writers:\n+\t// clean methods never resize the slice (they only may set pointer to nil),\n+\t// and Add and Write require w.writersWriteMu, which we are still holding\n+\tw.writersUpdateMu.Unlock()\n+\n+\tif writers == nil {\n+\t\treturn\n+\t}\n+\n \tvar evict []int\n-\tfor i, sw := range w.writers {\n+\tfor i, sw := range *writers {\n \t\tif n, err := sw.Write(p); err != nil || n != len(p) {\n \t\t\t// On error, evict the writer\n \t\t\tevict = append(evict, i)\n \t\t}\n \t}\n+\n+\tw.writersUpdateMu.Lock()\n+\t// at this point w.writers might have already been set to nil, but we're\n+\t// not affected by this as we are using a copy\n \tfor n, i := range evict {\n-\t\tw.writers = append(w.writers[:i-n], w.writers[i-n+1:]...)\n+\t\t*writers = append((*writers)[:i-n], (*writers)[i-n+1:]...)\n \t}\n-\tw.mu.Unlock()\n+\tw.writersUpdateMu.Unlock()\n+\n \treturn len(p), nil\n }\n \n+func (w *Unbuffered) cleanUnlocked() {\n+\tif w.writers == nil {\n+\t\treturn\n+\t}\n+\tfor _, sw := range *w.writers {\n+\t\tsw.Close()\n+\t}\n+\tw.writers = nil\n+}\n+\n+func (w *Unbuffered) cleanWithWriteLock() {\n+\tw.writersUpdateMu.Lock()\n+\tw.cleanUnlocked()\n+\tw.writersUpdateMu.Unlock()\n+}\n+\n // Clean closes and removes all writers. Last non-eol-terminated part of data\n // will be saved.\n func (w *Unbuffered) Clean() error {\n-\tw.mu.Lock()\n-\tfor _, sw := range w.writers {\n-\t\tsw.Close()\n+\tw.writersWriteMu.Lock()\n+\n+\tw.cleanWithWriteLock()\n+\n+\tw.writersWriteMu.Unlock()\n+\treturn nil\n+}\n+\n+// CleanContext closes and removes all writers.\n+// CleanContext supports timeouts via the context to unblock and forcefully\n+// close the io streams. This function should only be used if all writers\n+// added to Unbuffered support concurrent calls to Close and Write: it will\n+// call Close while Write may be in progress in order to forcefully close\n+// writers\n+func (w *Unbuffered) CleanContext(ctx context.Context) error {\n+\t// there is essentially a race between normal cleaning (done while holding\n+\t// w.writersWriteMu) and forceful one - cleaningUnderway is used to tell\n+\t// who won the race and avoid double cleanup",
+        "comment_created_at": "2023-09-12T14:38:29+00:00",
+        "comment_author": "asterite3",
+        "comment_body": "> Sorry, have been out on leave for a while will take a look. Generally, re:\r\n> \r\n> > Is this an implementation variant we want to proceed with?\r\n> \r\n> I think the answer is yes, since it seems both cleaner and more correct. I'll try to review it soon :)\r\n\r\nOkay! -)\r\n\r\nThe variant with atomics is certainly worse and should not be chosen, but I encourage you to also check out the variant linked from my previous comment, which also uses `sync.Once`, but inside `CleanContext`, and where `writersWriteMu` is a `sync.Mutex`",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "3881788894",
+    "pr_number": 53497,
+    "pr_file": "daemon/containerd/resolver.go",
+    "created_at": "2026-08-28T15:22:18+00:00",
+    "commented_code": "func (i *ImageService) newResolverFromAuthConfig(ctx context.Context, authConfig *registrytypes.AuthConfig, ref reference.Named, metaHeaders http.Header) (remotes.Resolver, docker.StatusTracker) {\n \ttracker := docker.NewInMemoryTracker()\n \n-\thosts := hostsWrapper(i.registryHosts, authConfig, ref)\n+\thosts := i.registryHosts\n+\tif authConfig != nil {\n+\t\tauthConfig := *authConfig\n+\t\tvar mu sync.Mutex\n+\t\t// Keep each host, client, and authorizer together so registry and token\n+\t\t// requests use matching transport settings across resolver phases.\n+\t\thostsByName := map[string][]docker.RegistryHost{}\n+\t\thosts = func(name string) ([]docker.RegistryHost, error) {\n+\t\t\tmu.Lock()\n+\t\t\tdefer mu.Unlock()\n+\n+\t\t\tif hosts, ok := hostsByName[name]; ok {\n+\t\t\t\treturn hosts, nil\n+\t\t\t}\n+\t\t\thosts, err := hostsWrapper(i.registryHosts, authConfig, ref, name)\n+\t\t\tif err != nil {\n+\t\t\t\treturn nil, err\n+\t\t\t}\n+\t\t\thostsByName[name] = hosts\n+\t\t\treturn hosts, nil\n+\t\t}",
+    "repo_full_name": "moby/moby",
+    "discussion_comments": [
+      {
+        "comment_id": "3881788894",
+        "repo_full_name": "moby/moby",
+        "pr_number": 53497,
+        "pr_file": "daemon/containerd/resolver.go",
+        "discussion_id": "3881788894",
+        "commented_code": "@@ -19,7 +20,28 @@ import (\n func (i *ImageService) newResolverFromAuthConfig(ctx context.Context, authConfig *registrytypes.AuthConfig, ref reference.Named, metaHeaders http.Header) (remotes.Resolver, docker.StatusTracker) {\n \ttracker := docker.NewInMemoryTracker()\n \n-\thosts := hostsWrapper(i.registryHosts, authConfig, ref)\n+\thosts := i.registryHosts\n+\tif authConfig != nil {\n+\t\tauthConfig := *authConfig\n+\t\tvar mu sync.Mutex\n+\t\t// Keep each host, client, and authorizer together so registry and token\n+\t\t// requests use matching transport settings across resolver phases.\n+\t\thostsByName := map[string][]docker.RegistryHost{}\n+\t\thosts = func(name string) ([]docker.RegistryHost, error) {\n+\t\t\tmu.Lock()\n+\t\t\tdefer mu.Unlock()\n+\n+\t\t\tif hosts, ok := hostsByName[name]; ok {\n+\t\t\t\treturn hosts, nil\n+\t\t\t}\n+\t\t\thosts, err := hostsWrapper(i.registryHosts, authConfig, ref, name)\n+\t\t\tif err != nil {\n+\t\t\t\treturn nil, err\n+\t\t\t}\n+\t\t\thostsByName[name] = hosts\n+\t\t\treturn hosts, nil\n+\t\t}",
+        "comment_created_at": "2026-08-28T15:22:18+00:00",
+        "comment_author": "thaJeztah",
+        "comment_body": "Not sure if a good suggestion, but AI was flagging the the lock is held for the entire sequence, including the `hostsWrapper` which potentially could be costly, but not sure if the suggestion is a bit too much;\n\n```go\nfunc (i *ImageService) newResolverFromAuthConfig(ctx context.Context, authConfig *registrytypes.AuthConfig, ref reference.Named, metaHeaders http.Header) (remotes.Resolver, docker.StatusTracker) {\n\ttracker := docker.NewInMemoryTracker()\n\n\thosts := i.registryHosts\n\tif authConfig != nil {\n\t\tauthConfig := *authConfig\n\t\ttype hostsEntry struct {\n\t\t\tonce  sync.Once\n\t\t\thosts []docker.RegistryHost\n\t\t\terr   error\n\t\t}\n\n\t\tvar mu sync.Mutex\n\t\thostsByName := map[string]*hostsEntry{}\n\n\t\t// Keep each host, client, and authorizer together so registry and token\n\t\t// requests use matching transport settings across resolver phases.\n\t\thosts = func(name string) ([]docker.RegistryHost, error) {\n\t\t\tmu.Lock()\n\t\t\tentry := hostsByName[name]\n\t\t\tif entry == nil {\n\t\t\t\tentry = new(hostsEntry)\n\t\t\t\thostsByName[name] = entry\n\t\t\t}\n\t\t\tmu.Unlock()\n\n\t\t\tentry.once.Do(func() {\n\t\t\t\tentry.hosts, entry.err = hostsWrapper(i.registryHosts, authConfig, ref, name)\n\t\t\t})\n\t\t\treturn entry.hosts, entry.err\n\t\t}\n\t}\n\n\theaders := http.Header{}\n\tif metaHeaders != nil {\n\t\theaders = metaHeaders.Clone()\n\t}\n\theaders.Set(\"User-Agent\", dockerversion.DockerUserAgent(ctx, useragent.VersionInfo{Name: \"containerd-client\", Version: version.Version}, useragent.VersionInfo{Name: \"storage-driver\", Version: i.snapshotter}))\n\n\treturn docker.NewResolver(docker.ResolverOptions{\n\t\tHosts:   hosts,\n\t\tTracker: tracker,\n\t\tHeaders: headers,\n\t}), tracker\n}\n```",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "3903263641",
+        "repo_full_name": "moby/moby",
+        "pr_number": 53497,
+        "pr_file": "daemon/containerd/resolver.go",
+        "discussion_id": "3881788894",
+        "commented_code": "@@ -19,7 +20,28 @@ import (\n func (i *ImageService) newResolverFromAuthConfig(ctx context.Context, authConfig *registrytypes.AuthConfig, ref reference.Named, metaHeaders http.Header) (remotes.Resolver, docker.StatusTracker) {\n \ttracker := docker.NewInMemoryTracker()\n \n-\thosts := hostsWrapper(i.registryHosts, authConfig, ref)\n+\thosts := i.registryHosts\n+\tif authConfig != nil {\n+\t\tauthConfig := *authConfig\n+\t\tvar mu sync.Mutex\n+\t\t// Keep each host, client, and authorizer together so registry and token\n+\t\t// requests use matching transport settings across resolver phases.\n+\t\thostsByName := map[string][]docker.RegistryHost{}\n+\t\thosts = func(name string) ([]docker.RegistryHost, error) {\n+\t\t\tmu.Lock()\n+\t\t\tdefer mu.Unlock()\n+\n+\t\t\tif hosts, ok := hostsByName[name]; ok {\n+\t\t\t\treturn hosts, nil\n+\t\t\t}\n+\t\t\thosts, err := hostsWrapper(i.registryHosts, authConfig, ref, name)\n+\t\t\tif err != nil {\n+\t\t\t\treturn nil, err\n+\t\t\t}\n+\t\t\thostsByName[name] = hosts\n+\t\t\treturn hosts, nil\n+\t\t}",
+        "comment_created_at": "2026-09-01T10:40:37+00:00",
+        "comment_author": "vvoland",
+        "comment_body": "IIUC this would matter if the resolver was actually used for multiple image references at the same time.\nIn our case, Resolve and Fetch are called sequentially anyway, so holding the lock for longer shouldn't really be an issue.",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "3832645859",
+    "pr_number": 53435,
+    "pr_file": "daemon/libnetwork/networkdb/cluster.go",
+    "created_at": "2026-08-21T18:20:17+00:00",
+    "commented_code": "func (nDB *NetworkDB) triggerFunc(stagger time.Duration, C <-chan time.Time, f func()) {\n \tif stagger > 0 {\n-\t\t// Use a random stagger to avoid synchronizing.\n-\t\trandStagger := time.Duration(rand.Int64N(int64(stagger))) // #nosec G404 -- use of math/rand/v2 is fine for this purpose.\n+\t\t// Use a random stagger to avoid synchronizing. Drawn from this\n+\t\t// instance's own RNG rather than the math/rand/v2 global, which has no\n+\t\t// Seed function at all: with the global, the phase of every ticker in\n+\t\t// the process is unreproducible, and a test cannot replay a gossip\n+\t\t// interleaving it recorded.\n+\t\tnDB.rngMu.Lock()",
+    "repo_full_name": "moby/moby",
+    "discussion_comments": [
+      {
+        "comment_id": "3832645859",
+        "repo_full_name": "moby/moby",
+        "pr_number": 53435,
+        "pr_file": "daemon/libnetwork/networkdb/cluster.go",
+        "discussion_id": "3832645859",
+        "commented_code": "@@ -238,8 +237,14 @@ func (nDB *NetworkDB) clusterLeave() error {\n \n func (nDB *NetworkDB) triggerFunc(stagger time.Duration, C <-chan time.Time, f func()) {\n \tif stagger > 0 {\n-\t\t// Use a random stagger to avoid synchronizing.\n-\t\trandStagger := time.Duration(rand.Int64N(int64(stagger))) // #nosec G404 -- use of math/rand/v2 is fine for this purpose.\n+\t\t// Use a random stagger to avoid synchronizing. Drawn from this\n+\t\t// instance's own RNG rather than the math/rand/v2 global, which has no\n+\t\t// Seed function at all: with the global, the phase of every ticker in\n+\t\t// the process is unreproducible, and a test cannot replay a gossip\n+\t\t// interleaving it recorded.\n+\t\tnDB.rngMu.Lock()",
+        "comment_created_at": "2026-08-21T18:20:17+00:00",
+        "comment_author": "vvoland",
+        "comment_body": "The seeded RNG is still consumed concurrently by the six `triggerFunc` goroutines.\n\n`rngMu` prevents a data race, but scheduler order determines which trigger receives each draw. Because these triggers use different intervals and functions, replaying the same seed can still produce different ticker phases and gossip interleavings.",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "3833238550",
+        "repo_full_name": "moby/moby",
+        "pr_number": 53435,
+        "pr_file": "daemon/libnetwork/networkdb/cluster.go",
+        "discussion_id": "3832645859",
+        "commented_code": "@@ -238,8 +237,14 @@ func (nDB *NetworkDB) clusterLeave() error {\n \n func (nDB *NetworkDB) triggerFunc(stagger time.Duration, C <-chan time.Time, f func()) {\n \tif stagger > 0 {\n-\t\t// Use a random stagger to avoid synchronizing.\n-\t\trandStagger := time.Duration(rand.Int64N(int64(stagger))) // #nosec G404 -- use of math/rand/v2 is fine for this purpose.\n+\t\t// Use a random stagger to avoid synchronizing. Drawn from this\n+\t\t// instance's own RNG rather than the math/rand/v2 global, which has no\n+\t\t// Seed function at all: with the global, the phase of every ticker in\n+\t\t// the process is unreproducible, and a test cannot replay a gossip\n+\t\t// interleaving it recorded.\n+\t\tnDB.rngMu.Lock()",
+        "comment_created_at": "2026-08-21T19:51:54+00:00",
+        "comment_author": "corhere",
+        "comment_body": "Good point. RNG draws now happen in a deterministic order in the goroutine-spawning loop.",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "3835772085",
+    "pr_number": 53433,
+    "pr_file": "daemon/libnetwork/iptables/firewalld.go",
+    "created_at": "2026-08-22T10:04:47+00:00",
+    "commented_code": "// UsingFirewalld returns true if iptables rules will be applied via firewalld's\n // passthrough interface.\n func UsingFirewalld() bool {\n-\t_ = initCheck()\n+\tfirewalldOnce.Do(initFirewalld)\n \treturn firewalldRunning",
+    "repo_full_name": "moby/moby",
+    "discussion_comments": [
+      {
+        "comment_id": "3835772085",
+        "repo_full_name": "moby/moby",
+        "pr_number": 53433,
+        "pr_file": "daemon/libnetwork/iptables/firewalld.go",
+        "discussion_id": "3835772085",
+        "commented_code": "@@ -47,7 +47,7 @@ var (\n // UsingFirewalld returns true if iptables rules will be applied via firewalld's\n // passthrough interface.\n func UsingFirewalld() bool {\n-\t_ = initCheck()\n+\tfirewalldOnce.Do(initFirewalld)\n \treturn firewalldRunning",
+        "comment_created_at": "2026-08-22T10:04:47+00:00",
+        "comment_author": "thaJeztah",
+        "comment_body": "Can we change `firewalldRunning` to a sync.OnceValue' instead? Then code using `firewalldRunning` doesn't  have to recall \"run the init function first\"",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "3676856644",
+    "pr_number": 53235,
+    "pr_file": "daemon/libnetwork/internal/nftables/nft_cgo_linux.go",
+    "created_at": "2026-07-29T18:15:42+00:00",
+    "commented_code": "cCmd := C.CString(string(nftCmd))\n \tdefer C.free(unsafe.Pointer(cCmd))\n \n-\tret := C.nft_run_cmd_from_buffer((*C.struct_nft_ctx)(h), cCmd)\n-\tstdout := C.GoString(C.nft_ctx_get_output_buffer((*C.struct_nft_ctx)(h)))\n-\tstderr := C.GoString(C.nft_ctx_get_error_buffer((*C.struct_nft_ctx)(h)))\n+\tret := C.nft_run_cmd_from_buffer(h.handle, cCmd)\n+\tstdout := C.GoString(C.nft_ctx_get_output_buffer(h.handle))\n+\tstderr := C.GoString(C.nft_ctx_get_error_buffer(h.handle))",
+    "repo_full_name": "moby/moby",
+    "discussion_comments": [
+      {
+        "comment_id": "3676967584",
+        "repo_full_name": "moby/moby",
+        "pr_number": 53235,
+        "pr_file": "daemon/libnetwork/internal/nftables/nft_cgo_linux.go",
+        "discussion_id": "3676856644",
+        "commented_code": "@@ -34,9 +41,12 @@ func (h *nftCtx) Apply(ctx context.Context, nftCmd []byte) error {\n \tcCmd := C.CString(string(nftCmd))\n \tdefer C.free(unsafe.Pointer(cCmd))\n \n-\tret := C.nft_run_cmd_from_buffer((*C.struct_nft_ctx)(h), cCmd)\n-\tstdout := C.GoString(C.nft_ctx_get_output_buffer((*C.struct_nft_ctx)(h)))\n-\tstderr := C.GoString(C.nft_ctx_get_error_buffer((*C.struct_nft_ctx)(h)))\n+\tret := C.nft_run_cmd_from_buffer(h.handle, cCmd)\n+\tstdout := C.GoString(C.nft_ctx_get_output_buffer(h.handle))\n+\tstderr := C.GoString(C.nft_ctx_get_error_buffer(h.handle))",
+        "comment_created_at": "2026-07-29T18:15:42+00:00",
+        "comment_author": "corhere",
+        "comment_body": "Added the guard in 6695cf3113 \u2014 `Apply()` now returns an error rather than handing a nil handle to libnftables.\n\nI left the second half of the suggestion out. Snapshotting `h.handle` into a local only matters if the field can change part-way through `Apply()`, which requires a concurrent `Close()` \u2014 that is an unsynchronized write racing the reads, so it is a data race with or without the snapshot, and snapshotting would turn it into a use-after-free instead of preventing anything. Callers serialize on `table.applyLock`. It would also move the receiver's last mention earlier in the function, which is precisely what the `runtime.KeepAlive(h)` below is there to prevent: the cleanup must not be able to free the context while `nft_run_cmd_from_buffer()` is still using it.\n\nFor the record, the nil dereference was not reachable. Every path into `Apply()` goes through `table.nftApply()`, which nil-checks the `*nftCtx` and creates a fresh context when the table has been closed, and `RunCmd()` owns its context for the duration of a single call. Before this PR, that same use-after-close passed a dangling pointer to freed C memory, which is worse than a NULL dereference. The guard is defence in depth for future callers, not a fix for a live bug.\n\n---\n*This reply was generated by Claude Opus 5 (Claude Code), reviewed and posted by @corhere.*",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "3637686083",
+    "pr_number": 53144,
+    "pr_file": "daemon/kill.go",
+    "created_at": "2026-07-23T11:21:10+00:00",
+    "commented_code": null,
+    "repo_full_name": "moby/moby",
+    "discussion_comments": [
+      {
+        "comment_id": "3637686083",
+        "repo_full_name": "moby/moby",
+        "pr_number": 53144,
+        "pr_file": "daemon/kill.go",
+        "discussion_id": "3637686083",
+        "commented_code": null,
+        "comment_created_at": "2026-07-23T11:21:10+00:00",
+        "comment_author": "thaJeztah",
+        "comment_body": "Unrelated; we should look at passing through, and cleaning up the contexts; this could use a `context.WithoutCancel`; likely the code below should use the same / similar.\n\nThere's some trip-hazard in this code to pass through the wrong context at places and/or someone to pass through the actual context (where some killing / stopping steps may be irreversible). ",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "3539844442",
+    "pr_number": 53003,
+    "pr_file": "daemon/libnetwork/resolver.go",
+    "created_at": "2026-07-07T21:40:15+00:00",
+    "commented_code": "//nolint:gosec // The RNG is not used in a security-sensitive context.\n var (\n-\tshuffleRNG   = rand.New(rand.NewSource(time.Now().Unix()))\n+\tshuffleRNG   = rand.New(rand.NewSource(time.Now().UnixNano()))\n \tshuffleRNGMu sync.Mutex\n )\n \n func shuffleAddr(addr []net.IP) []net.IP {\n \tshuffleRNGMu.Lock()\n \tdefer shuffleRNGMu.Unlock()\n-\tfor i := len(addr) - 1; i > 0; i-- {\n-\t\tr := shuffleRNG.Intn(i + 1) //nolint:gosec // gosec complains about the use of rand here. It should be fine.\n-\t\taddr[i], addr[r] = addr[r], addr[i]\n-\t}\n+\tshuffleRNG.Shuffle(len(addr), func(i, j int) {\n+\t\taddr[i], addr[j] = addr[j], addr[i]\n+\t})\n \treturn addr\n }",
+    "repo_full_name": "moby/moby",
+    "discussion_comments": [
+      {
+        "comment_id": "3539844442",
+        "repo_full_name": "moby/moby",
+        "pr_number": 53003,
+        "pr_file": "daemon/libnetwork/resolver.go",
+        "discussion_id": "3539844442",
+        "commented_code": "@@ -271,17 +271,16 @@ func (r *Resolver) filterExtServers(extDNS []extDNSEntry) []extDNSEntry {\n \n //nolint:gosec // The RNG is not used in a security-sensitive context.\n var (\n-\tshuffleRNG   = rand.New(rand.NewSource(time.Now().Unix()))\n+\tshuffleRNG   = rand.New(rand.NewSource(time.Now().UnixNano()))\n \tshuffleRNGMu sync.Mutex\n )\n \n func shuffleAddr(addr []net.IP) []net.IP {\n \tshuffleRNGMu.Lock()\n \tdefer shuffleRNGMu.Unlock()\n-\tfor i := len(addr) - 1; i > 0; i-- {\n-\t\tr := shuffleRNG.Intn(i + 1) //nolint:gosec // gosec complains about the use of rand here. It should be fine.\n-\t\taddr[i], addr[r] = addr[r], addr[i]\n-\t}\n+\tshuffleRNG.Shuffle(len(addr), func(i, j int) {\n+\t\taddr[i], addr[j] = addr[j], addr[i]\n+\t})\n \treturn addr\n }",
+        "comment_created_at": "2026-07-07T21:40:15+00:00",
+        "comment_author": "thaJeztah",
+        "comment_body": "I think we can simplify this significantly; AFAICS we don't need the mutex and no need to create the `shuffleRNG`; we can just use the `rand.Shuffle` \n\n```go\n\trand.Shuffle(len(addr), func(i, j int) {\n\t\taddr[i], addr[j] = addr[j], addr[i]\n\t})\n```\n\n",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "3541680263",
+        "repo_full_name": "moby/moby",
+        "pr_number": 53003,
+        "pr_file": "daemon/libnetwork/resolver.go",
+        "discussion_id": "3539844442",
+        "commented_code": "@@ -271,17 +271,16 @@ func (r *Resolver) filterExtServers(extDNS []extDNSEntry) []extDNSEntry {\n \n //nolint:gosec // The RNG is not used in a security-sensitive context.\n var (\n-\tshuffleRNG   = rand.New(rand.NewSource(time.Now().Unix()))\n+\tshuffleRNG   = rand.New(rand.NewSource(time.Now().UnixNano()))\n \tshuffleRNGMu sync.Mutex\n )\n \n func shuffleAddr(addr []net.IP) []net.IP {\n \tshuffleRNGMu.Lock()\n \tdefer shuffleRNGMu.Unlock()\n-\tfor i := len(addr) - 1; i > 0; i-- {\n-\t\tr := shuffleRNG.Intn(i + 1) //nolint:gosec // gosec complains about the use of rand here. It should be fine.\n-\t\taddr[i], addr[r] = addr[r], addr[i]\n-\t}\n+\tshuffleRNG.Shuffle(len(addr), func(i, j int) {\n+\t\taddr[i], addr[j] = addr[j], addr[i]\n+\t})\n \treturn addr\n }",
+        "comment_created_at": "2026-07-08T06:25:30+00:00",
+        "comment_author": "SABITHSAHEB",
+        "comment_body": "Makes sense. Switched to math/rand/v2 and dropped the custom RNG, mutex and shuffleAddr entirely. The shuffle is now inlined in handleIPQuery and the len(addr) > 1 check is gone too. Updated the commit message to match the new approach.",
+        "pr_file_module": null
+      }
+    ]
+  }
+]

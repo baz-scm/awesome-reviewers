@@ -1,0 +1,446 @@
+[
+  {
+    "discussion_id": "4590126044",
+    "pr_number": 17512,
+    "pr_file": "src/compiler/shared_storage.rs",
+    "created_at": "2026-11-16T18:59:32+00:00",
+    "commented_code": "+use std::fs::File;\n+use std::io::ErrorKind;\n+use std::path::{Path, PathBuf};\n+\n+use anyhow::bail;\n+use blake3::Hash;\n+use cargo_util::paths::create_dir_all;\n+use filetime::FileTime;\n+use tracing::{instrument, trace};\n+\n+use crate::CargoResult;\n+use crate::compiler::layout::SharedStorageLayout;\n+\n+pub struct SharedStorage {\n+    layout: SharedStorageLayout,\n+    force_hardlink: bool,\n+}\n+\n+impl SharedStorage {\n+    pub fn new(root: PathBuf, build_dir: &Path) -> CargoResult<Self> {\n+        create_dir_all(&root)?;\n+\n+        if !is_same_filesystem(&root, build_dir).unwrap_or(false) {\n+            bail!(\"blob storage and build-dir are on different file systems\")\n+        }\n+\n+        #[expect(\n+            clippy::disallowed_methods,\n+            reason = \"testing only, no reason for config support\"\n+        )]\n+        let force_hardlink =\n+            std::env::var_os(\"__CARGO_TEST_SHARED_STORAGE_FORCE_HARDLINK\").is_some();\n+\n+        Ok(Self {\n+            layout: SharedStorageLayout::new(&root),\n+            force_hardlink,\n+        })\n+    }\n+\n+    pub fn insert_or_dedup_out_dir(&self, out_dir: &Path) -> CargoResult<()> {\n+        for entry in walkdir::WalkDir::new(out_dir) {\n+            let Ok(entry) = entry else {\n+                continue;\n+            };\n+            if entry.file_type().is_file() {\n+                let hash = self.insert_or_dedup(entry.path())?;\n+                trace!(path = ?entry.path(), hash = hash.to_hex().to_string(), \"inserted file into blob storage\");\n+            }\n+        }\n+\n+        Ok(())\n+    }\n+\n+    /// Inserts or deduplicates a file already in blob storage.\n+    ///\n+    /// This function will prefer reflink if available on the current filesystem but fallback to\n+    /// hardlinking.\n+    fn insert_or_dedup(&self, path: &Path) -> CargoResult<Hash> {\n+        let hash = Self::hash(path)?;\n+        let hash_as_str = hash.to_hex().to_string();\n+        let storage_path = self\n+            .layout\n+            .blobs\n+            .join(&hash_as_str[..2])\n+            .join(&hash_as_str[2..]);\n+\n+        if self.insert(path, &storage_path)? {\n+            return Ok(hash);\n+        }\n+\n+        self.dedup(path, &storage_path)?;\n+",
+    "repo_full_name": "rust-lang/cargo",
+    "discussion_comments": [
+      {
+        "comment_id": "4590126044",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 17512,
+        "pr_file": "src/compiler/shared_storage.rs",
+        "discussion_id": "4590126044",
+        "commented_code": "@@ -0,0 +1,196 @@\n+use std::fs::File;\n+use std::io::ErrorKind;\n+use std::path::{Path, PathBuf};\n+\n+use anyhow::bail;\n+use blake3::Hash;\n+use cargo_util::paths::create_dir_all;\n+use filetime::FileTime;\n+use tracing::{instrument, trace};\n+\n+use crate::CargoResult;\n+use crate::compiler::layout::SharedStorageLayout;\n+\n+pub struct SharedStorage {\n+    layout: SharedStorageLayout,\n+    force_hardlink: bool,\n+}\n+\n+impl SharedStorage {\n+    pub fn new(root: PathBuf, build_dir: &Path) -> CargoResult<Self> {\n+        create_dir_all(&root)?;\n+\n+        if !is_same_filesystem(&root, build_dir).unwrap_or(false) {\n+            bail!(\"blob storage and build-dir are on different file systems\")\n+        }\n+\n+        #[expect(\n+            clippy::disallowed_methods,\n+            reason = \"testing only, no reason for config support\"\n+        )]\n+        let force_hardlink =\n+            std::env::var_os(\"__CARGO_TEST_SHARED_STORAGE_FORCE_HARDLINK\").is_some();\n+\n+        Ok(Self {\n+            layout: SharedStorageLayout::new(&root),\n+            force_hardlink,\n+        })\n+    }\n+\n+    pub fn insert_or_dedup_out_dir(&self, out_dir: &Path) -> CargoResult<()> {\n+        for entry in walkdir::WalkDir::new(out_dir) {\n+            let Ok(entry) = entry else {\n+                continue;\n+            };\n+            if entry.file_type().is_file() {\n+                let hash = self.insert_or_dedup(entry.path())?;\n+                trace!(path = ?entry.path(), hash = hash.to_hex().to_string(), \"inserted file into blob storage\");\n+            }\n+        }\n+\n+        Ok(())\n+    }\n+\n+    /// Inserts or deduplicates a file already in blob storage.\n+    ///\n+    /// This function will prefer reflink if available on the current filesystem but fallback to\n+    /// hardlinking.\n+    fn insert_or_dedup(&self, path: &Path) -> CargoResult<Hash> {\n+        let hash = Self::hash(path)?;\n+        let hash_as_str = hash.to_hex().to_string();\n+        let storage_path = self\n+            .layout\n+            .blobs\n+            .join(&hash_as_str[..2])\n+            .join(&hash_as_str[2..]);\n+\n+        if self.insert(path, &storage_path)? {\n+            return Ok(hash);\n+        }\n+\n+        self.dedup(path, &storage_path)?;\n+",
+        "comment_created_at": "2026-11-16T18:59:32+00:00",
+        "comment_author": "epage",
+        "comment_body": "I'd prefer `dedup` be put in an `else` to emphasize that the mutually exclusive business logic, see also https://epage.github.io/dev/rust-style/#f-visual\n\n*[View changes since the review](https://triagebot.infra.rust-lang.org/gh-changes-since/rust-lang/cargo/17512/f93c676e3e7ab1aee08dc95d869700f6b99a1a20..ba24d3ebdc8adf2b8661cf3ac3bfa60d9d7d6402)*",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "4630780474",
+    "pr_number": 17512,
+    "pr_file": "src/compiler/shared_storage.rs",
+    "created_at": "2026-11-19T15:17:47+00:00",
+    "commented_code": "+use std::collections::BTreeMap;\n+use std::fs::File;\n+use std::io::ErrorKind;\n+use std::path::{Path, PathBuf};\n+use std::time::{SystemTime, UNIX_EPOCH};\n+\n+use anyhow::bail;\n+use blake3::Hash;\n+use cargo_util::paths::{self, create_dir_all};\n+use filetime::FileTime;\n+use serde::{Deserialize, Serialize};\n+use tracing::{instrument, trace};\n+\n+use crate::CargoResult;\n+use crate::compiler::layout::SharedStorageLayout;\n+\n+pub struct SharedStorage {\n+    layout: SharedStorageLayout,\n+    force_hardlink: bool,\n+}\n+\n+impl SharedStorage {\n+    pub fn new(root: PathBuf, build_dir: &Path) -> CargoResult<Self> {\n+        create_dir_all(&root)?;\n+\n+        if !is_same_filesystem(&root, build_dir).unwrap_or(false) {\n+            bail!(\"object storage and build-dir are on different file systems\")\n+        }\n+\n+        #[expect(\n+            clippy::disallowed_methods,\n+            reason = \"testing only, no reason for config support\"\n+        )]\n+        let force_hardlink =\n+            std::env::var_os(\"__CARGO_TEST_SHARED_STORAGE_FORCE_HARDLINK\").is_some();\n+\n+        Ok(Self {\n+            layout: SharedStorageLayout::new(&root),\n+            force_hardlink,\n+        })\n+    }\n+\n+    pub fn insert_or_dedup_out_dir(&self, out_dir: &Path) -> CargoResult<String> {\n+        let mut objects = BTreeMap::new();\n+        for entry in walkdir::WalkDir::new(out_dir) {\n+            let Ok(entry) = entry else {\n+                continue;\n+            };\n+            if entry.file_type().is_file() {\n+                let hash = self\n+                    .insert_or_dedup_file(entry.path())?\n+                    .to_hex()\n+                    .to_string();\n+                trace!(path = ?entry.path(), hash, \"inserted file into object storage\");\n+                let path = entry.path().strip_prefix(out_dir)?.to_path_buf();\n+                objects.insert(path, hash);\n+            }\n+        }\n+\n+        let buf = serde_json::to_vec(&UnitOutputEntry { objects })?;\n+        let unit_output_hash = blake3::hash(&buf).to_hex().to_string();\n+        let path = self.layout.object(&unit_output_hash);\n+\n+        if !path.exists() {\n+            create_dir_all(&path.parent().unwrap())?;\n+            paths::write_atomic(path, buf)?;\n+        }\n+\n+        Ok(unit_output_hash)\n+    }\n+\n+    pub fn save_build_outputs(&self, hashes: &[String]) -> CargoResult<()> {\n+        let entry = BuildSnapshot {\n+            unit_outputs: hashes.to_vec(),\n+        };\n+\n+        let output = serde_json::to_vec(&entry)?;\n+\n+        let mut hasher = blake3::Hasher::new();\n+        hasher.update(&output);\n+        let hash = hasher.finalize().to_hex().to_string();\n+\n+        let path = self.layout.object(&hash);\n+\n+        if !path.exists() {\n+            create_dir_all(path.parent().unwrap())?;\n+            paths::write_atomic(path, output)?;\n+        }\n+\n+        let usage = self.layout.snapshot(&hash);\n+        create_dir_all(usage.parent().unwrap())?;\n+        let now = SystemTime::now()\n+            .duration_since(UNIX_EPOCH)\n+            .unwrap()\n+            .as_millis()\n+            .to_string();\n+\n+        paths::write_atomic(usage, now.as_bytes())?;\n+\n+        Ok(())\n+    }\n+\n+    pub fn unit_output_exists(&self, hash: &str) -> bool {\n+        debug_assert_eq!(hash.len(), 64);\n+        return self.layout.object(hash).exists();\n+    }\n+\n+    /// Inserts or deduplicates a file already in object storage.\n+    ///\n+    /// This function will prefer reflink if available on the current filesystem but fallback to\n+    /// hardlinking.\n+    fn insert_or_dedup_file(&self, path: &Path) -> CargoResult<Hash> {\n+        let hash = hash(path)?;\n+        let storage_path = self.layout.object(&hash.to_hex());\n+\n+        if self.insert(path, &storage_path)? {\n+            return Ok(hash);\n+        } else {\n+            self.dedup(path, &storage_path)?;\n+        }\n+\n+        Ok(hash)",
+    "repo_full_name": "rust-lang/cargo",
+    "discussion_comments": [
+      {
+        "comment_id": "4630780474",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 17512,
+        "pr_file": "src/compiler/shared_storage.rs",
+        "discussion_id": "4630780474",
+        "commented_code": "@@ -0,0 +1,254 @@\n+use std::collections::BTreeMap;\n+use std::fs::File;\n+use std::io::ErrorKind;\n+use std::path::{Path, PathBuf};\n+use std::time::{SystemTime, UNIX_EPOCH};\n+\n+use anyhow::bail;\n+use blake3::Hash;\n+use cargo_util::paths::{self, create_dir_all};\n+use filetime::FileTime;\n+use serde::{Deserialize, Serialize};\n+use tracing::{instrument, trace};\n+\n+use crate::CargoResult;\n+use crate::compiler::layout::SharedStorageLayout;\n+\n+pub struct SharedStorage {\n+    layout: SharedStorageLayout,\n+    force_hardlink: bool,\n+}\n+\n+impl SharedStorage {\n+    pub fn new(root: PathBuf, build_dir: &Path) -> CargoResult<Self> {\n+        create_dir_all(&root)?;\n+\n+        if !is_same_filesystem(&root, build_dir).unwrap_or(false) {\n+            bail!(\"object storage and build-dir are on different file systems\")\n+        }\n+\n+        #[expect(\n+            clippy::disallowed_methods,\n+            reason = \"testing only, no reason for config support\"\n+        )]\n+        let force_hardlink =\n+            std::env::var_os(\"__CARGO_TEST_SHARED_STORAGE_FORCE_HARDLINK\").is_some();\n+\n+        Ok(Self {\n+            layout: SharedStorageLayout::new(&root),\n+            force_hardlink,\n+        })\n+    }\n+\n+    pub fn insert_or_dedup_out_dir(&self, out_dir: &Path) -> CargoResult<String> {\n+        let mut objects = BTreeMap::new();\n+        for entry in walkdir::WalkDir::new(out_dir) {\n+            let Ok(entry) = entry else {\n+                continue;\n+            };\n+            if entry.file_type().is_file() {\n+                let hash = self\n+                    .insert_or_dedup_file(entry.path())?\n+                    .to_hex()\n+                    .to_string();\n+                trace!(path = ?entry.path(), hash, \"inserted file into object storage\");\n+                let path = entry.path().strip_prefix(out_dir)?.to_path_buf();\n+                objects.insert(path, hash);\n+            }\n+        }\n+\n+        let buf = serde_json::to_vec(&UnitOutputEntry { objects })?;\n+        let unit_output_hash = blake3::hash(&buf).to_hex().to_string();\n+        let path = self.layout.object(&unit_output_hash);\n+\n+        if !path.exists() {\n+            create_dir_all(&path.parent().unwrap())?;\n+            paths::write_atomic(path, buf)?;\n+        }\n+\n+        Ok(unit_output_hash)\n+    }\n+\n+    pub fn save_build_outputs(&self, hashes: &[String]) -> CargoResult<()> {\n+        let entry = BuildSnapshot {\n+            unit_outputs: hashes.to_vec(),\n+        };\n+\n+        let output = serde_json::to_vec(&entry)?;\n+\n+        let mut hasher = blake3::Hasher::new();\n+        hasher.update(&output);\n+        let hash = hasher.finalize().to_hex().to_string();\n+\n+        let path = self.layout.object(&hash);\n+\n+        if !path.exists() {\n+            create_dir_all(path.parent().unwrap())?;\n+            paths::write_atomic(path, output)?;\n+        }\n+\n+        let usage = self.layout.snapshot(&hash);\n+        create_dir_all(usage.parent().unwrap())?;\n+        let now = SystemTime::now()\n+            .duration_since(UNIX_EPOCH)\n+            .unwrap()\n+            .as_millis()\n+            .to_string();\n+\n+        paths::write_atomic(usage, now.as_bytes())?;\n+\n+        Ok(())\n+    }\n+\n+    pub fn unit_output_exists(&self, hash: &str) -> bool {\n+        debug_assert_eq!(hash.len(), 64);\n+        return self.layout.object(hash).exists();\n+    }\n+\n+    /// Inserts or deduplicates a file already in object storage.\n+    ///\n+    /// This function will prefer reflink if available on the current filesystem but fallback to\n+    /// hardlinking.\n+    fn insert_or_dedup_file(&self, path: &Path) -> CargoResult<Hash> {\n+        let hash = hash(path)?;\n+        let storage_path = self.layout.object(&hash.to_hex());\n+\n+        if self.insert(path, &storage_path)? {\n+            return Ok(hash);\n+        } else {\n+            self.dedup(path, &storage_path)?;\n+        }\n+\n+        Ok(hash)",
+        "comment_created_at": "2026-11-19T15:17:47+00:00",
+        "comment_author": "epage",
+        "comment_body": "With the `else` now being used, you don't need to early return but just move the `Ok(hash)` into the `else`\n\n*[View changes since the review](https://triagebot.infra.rust-lang.org/gh-changes-since/rust-lang/cargo/17512/e35351676760e4c90ccad19aaf85cec75e1af8b3..bf8026df2a10e102e08cd32abfca3e6f71a91a8d)*",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "4630975483",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 17512,
+        "pr_file": "src/compiler/shared_storage.rs",
+        "discussion_id": "4630780474",
+        "commented_code": "@@ -0,0 +1,254 @@\n+use std::collections::BTreeMap;\n+use std::fs::File;\n+use std::io::ErrorKind;\n+use std::path::{Path, PathBuf};\n+use std::time::{SystemTime, UNIX_EPOCH};\n+\n+use anyhow::bail;\n+use blake3::Hash;\n+use cargo_util::paths::{self, create_dir_all};\n+use filetime::FileTime;\n+use serde::{Deserialize, Serialize};\n+use tracing::{instrument, trace};\n+\n+use crate::CargoResult;\n+use crate::compiler::layout::SharedStorageLayout;\n+\n+pub struct SharedStorage {\n+    layout: SharedStorageLayout,\n+    force_hardlink: bool,\n+}\n+\n+impl SharedStorage {\n+    pub fn new(root: PathBuf, build_dir: &Path) -> CargoResult<Self> {\n+        create_dir_all(&root)?;\n+\n+        if !is_same_filesystem(&root, build_dir).unwrap_or(false) {\n+            bail!(\"object storage and build-dir are on different file systems\")\n+        }\n+\n+        #[expect(\n+            clippy::disallowed_methods,\n+            reason = \"testing only, no reason for config support\"\n+        )]\n+        let force_hardlink =\n+            std::env::var_os(\"__CARGO_TEST_SHARED_STORAGE_FORCE_HARDLINK\").is_some();\n+\n+        Ok(Self {\n+            layout: SharedStorageLayout::new(&root),\n+            force_hardlink,\n+        })\n+    }\n+\n+    pub fn insert_or_dedup_out_dir(&self, out_dir: &Path) -> CargoResult<String> {\n+        let mut objects = BTreeMap::new();\n+        for entry in walkdir::WalkDir::new(out_dir) {\n+            let Ok(entry) = entry else {\n+                continue;\n+            };\n+            if entry.file_type().is_file() {\n+                let hash = self\n+                    .insert_or_dedup_file(entry.path())?\n+                    .to_hex()\n+                    .to_string();\n+                trace!(path = ?entry.path(), hash, \"inserted file into object storage\");\n+                let path = entry.path().strip_prefix(out_dir)?.to_path_buf();\n+                objects.insert(path, hash);\n+            }\n+        }\n+\n+        let buf = serde_json::to_vec(&UnitOutputEntry { objects })?;\n+        let unit_output_hash = blake3::hash(&buf).to_hex().to_string();\n+        let path = self.layout.object(&unit_output_hash);\n+\n+        if !path.exists() {\n+            create_dir_all(&path.parent().unwrap())?;\n+            paths::write_atomic(path, buf)?;\n+        }\n+\n+        Ok(unit_output_hash)\n+    }\n+\n+    pub fn save_build_outputs(&self, hashes: &[String]) -> CargoResult<()> {\n+        let entry = BuildSnapshot {\n+            unit_outputs: hashes.to_vec(),\n+        };\n+\n+        let output = serde_json::to_vec(&entry)?;\n+\n+        let mut hasher = blake3::Hasher::new();\n+        hasher.update(&output);\n+        let hash = hasher.finalize().to_hex().to_string();\n+\n+        let path = self.layout.object(&hash);\n+\n+        if !path.exists() {\n+            create_dir_all(path.parent().unwrap())?;\n+            paths::write_atomic(path, output)?;\n+        }\n+\n+        let usage = self.layout.snapshot(&hash);\n+        create_dir_all(usage.parent().unwrap())?;\n+        let now = SystemTime::now()\n+            .duration_since(UNIX_EPOCH)\n+            .unwrap()\n+            .as_millis()\n+            .to_string();\n+\n+        paths::write_atomic(usage, now.as_bytes())?;\n+\n+        Ok(())\n+    }\n+\n+    pub fn unit_output_exists(&self, hash: &str) -> bool {\n+        debug_assert_eq!(hash.len(), 64);\n+        return self.layout.object(hash).exists();\n+    }\n+\n+    /// Inserts or deduplicates a file already in object storage.\n+    ///\n+    /// This function will prefer reflink if available on the current filesystem but fallback to\n+    /// hardlinking.\n+    fn insert_or_dedup_file(&self, path: &Path) -> CargoResult<Hash> {\n+        let hash = hash(path)?;\n+        let storage_path = self.layout.object(&hash.to_hex());\n+\n+        if self.insert(path, &storage_path)? {\n+            return Ok(hash);\n+        } else {\n+            self.dedup(path, &storage_path)?;\n+        }\n+\n+        Ok(hash)",
+        "comment_created_at": "2026-11-19T15:32:23+00:00",
+        "comment_author": "ranger-ross",
+        "comment_body": "I think at this point it can just be \r\n\r\n```rs\r\nif !self.insert(path, &storage_path)? {\r\n    self.dedup(path, &storage_path)?;\r\n}\r\n\r\nOk(hash)\r\n```\r\n\r\nnot sure why I didn't do this first",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "1698464835",
+    "pr_number": 14326,
+    "pr_file": "src/cargo/util/command_prelude.rs",
+    "created_at": "2024-07-31T12:57:03+00:00",
+    "commented_code": "}\n }\n \n+pub fn lockfile_path(\n+    lockfile_path: Option<&Path>,\n+    gctx: &GlobalContext,\n+) -> CargoResult<Option<PathBuf>> {\n+    let path;\n+\n+    if let Some(lockfile_path) = lockfile_path {",
+    "repo_full_name": "rust-lang/cargo",
+    "discussion_comments": [
+      {
+        "comment_id": "1698464835",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 14326,
+        "pr_file": "src/cargo/util/command_prelude.rs",
+        "discussion_id": "1698464835",
+        "commented_code": "@@ -986,6 +1003,64 @@ pub fn root_manifest(manifest_path: Option<&Path>, gctx: &GlobalContext) -> Carg\n     }\n }\n \n+pub fn lockfile_path(\n+    lockfile_path: Option<&Path>,\n+    gctx: &GlobalContext,\n+) -> CargoResult<Option<PathBuf>> {\n+    let path;\n+\n+    if let Some(lockfile_path) = lockfile_path {",
+        "comment_created_at": "2024-07-31T12:57:03+00:00",
+        "comment_author": "weihanglo",
+        "comment_body": "Use `let-else` so we can have less indentation levels.\r\n\r\n```suggestion\r\n    let Some(lockfile_path) = lockfile_path else {\r\n        return Ok(None);\r\n    };\r\n```",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "1708652987",
+    "pr_number": 14326,
+    "pr_file": "src/cargo/core/workspace.rs",
+    "created_at": "2024-08-08T05:28:10+00:00",
+    "commented_code": "self\n     }\n \n+    pub fn lock_root(&self) -> Filesystem {\n+        if let Some(requested) = self.requested_lockfile_path.as_ref() {\n+            return Filesystem::new(\n+                requested\n+                    .parent()\n+                    .unwrap_or_else(|| unreachable!(\"Lockfile path can't be root\"))\n+                    .to_owned(),\n+            );\n+        }\n+        return self.default_lock_root();",
+    "repo_full_name": "rust-lang/cargo",
+    "discussion_comments": [
+      {
+        "comment_id": "1708652987",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 14326,
+        "pr_file": "src/cargo/core/workspace.rs",
+        "discussion_id": "1708652987",
+        "commented_code": "@@ -647,6 +651,30 @@ impl<'gctx> Workspace<'gctx> {\n         self\n     }\n \n+    pub fn lock_root(&self) -> Filesystem {\n+        if let Some(requested) = self.requested_lockfile_path.as_ref() {\n+            return Filesystem::new(\n+                requested\n+                    .parent()\n+                    .unwrap_or_else(|| unreachable!(\"Lockfile path can't be root\"))\n+                    .to_owned(),\n+            );\n+        }\n+        return self.default_lock_root();",
+        "comment_created_at": "2024-08-08T05:28:10+00:00",
+        "comment_author": "weihanglo",
+        "comment_body": "Unnecessary `return`.\r\n\r\n```suggestion\r\n        self.default_lock_root()\r\n```",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "1718734489",
+    "pr_number": 14326,
+    "pr_file": "tests/testsuite/lockfile_path.rs",
+    "created_at": "2024-08-15T17:14:23+00:00",
+    "commented_code": "+//! Tests for `lockfile-path` flag\n+\n+use cargo_test_support::compare::assert_e2e;\n+use cargo_test_support::registry::RegistryBuilder;\n+use cargo_test_support::{\n+    basic_bin_manifest, cargo_test, project, symlink_supported, Execs, Project, ProjectBuilder,\n+};\n+use snapbox::str;\n+use std::fs;\n+\n+const VALID_LOCKFILE: &str = r#\"# Test lockfile\n+version = 3\n+\n+[[package]]\n+name = \"test_foo\"\n+version = \"0.5.0\"\n+\"#;\n+\n+const LIB_TOML: &str = r#\"\n+        [package]\n+        name = \"test_bar\"\n+        version = \"0.1.0\"\n+        edition = \"2021\"\n+    \"#;\n+\n+fn make_project() -> ProjectBuilder {\n+    return project()",
+    "repo_full_name": "rust-lang/cargo",
+    "discussion_comments": [
+      {
+        "comment_id": "1718734489",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 14326,
+        "pr_file": "tests/testsuite/lockfile_path.rs",
+        "discussion_id": "1718734489",
+        "commented_code": "@@ -0,0 +1,510 @@\n+//! Tests for `lockfile-path` flag\n+\n+use cargo_test_support::compare::assert_e2e;\n+use cargo_test_support::registry::RegistryBuilder;\n+use cargo_test_support::{\n+    basic_bin_manifest, cargo_test, project, symlink_supported, Execs, Project, ProjectBuilder,\n+};\n+use snapbox::str;\n+use std::fs;\n+\n+const VALID_LOCKFILE: &str = r#\"# Test lockfile\n+version = 3\n+\n+[[package]]\n+name = \"test_foo\"\n+version = \"0.5.0\"\n+\"#;\n+\n+const LIB_TOML: &str = r#\"\n+        [package]\n+        name = \"test_bar\"\n+        version = \"0.1.0\"\n+        edition = \"2021\"\n+    \"#;\n+\n+fn make_project() -> ProjectBuilder {\n+    return project()",
+        "comment_created_at": "2024-08-15T17:14:23+00:00",
+        "comment_author": "weihanglo",
+        "comment_body": "`return` isn't needed, and ditto other places in this file.",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "2912894659",
+    "pr_number": 16603,
+    "pr_file": "src/cargo/core/compiler/unit_dependencies.rs",
+    "created_at": "2026-03-10T16:14:01+00:00",
+    "commented_code": "IS_NO_ARTIFACT_DEP,\n         )?;\n         ret.push(lib_unit_dep);\n-        if dep_lib.documented() && state.intent.wants_deps_docs() {\n+\n+        // Decide whether to document this dependency.\n+        // When public-dependency is enabled, only document:\n+        // - Direct dependencies of workspace members\n+        // - Public dependencies (recursively)\n+        // This dramatically speeds up documentation builds by excluding indirect\n+        // private dependencies that cannot be used by readers of the docs.\n+        let should_doc_dep = if public_deps_enabled && !is_root {\n+            state.resolve().is_public_dep(unit.pkg.package_id(), id)\n+        } else {\n+            true\n+        };",
+    "repo_full_name": "rust-lang/cargo",
+    "discussion_comments": [
+      {
+        "comment_id": "2912894659",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 16603,
+        "pr_file": "src/cargo/core/compiler/unit_dependencies.rs",
+        "discussion_id": "2912894659",
+        "commented_code": "@@ -658,7 +667,20 @@ fn compute_deps_doc(\n             IS_NO_ARTIFACT_DEP,\n         )?;\n         ret.push(lib_unit_dep);\n-        if dep_lib.documented() && state.intent.wants_deps_docs() {\n+\n+        // Decide whether to document this dependency.\n+        // When public-dependency is enabled, only document:\n+        // - Direct dependencies of workspace members\n+        // - Public dependencies (recursively)\n+        // This dramatically speeds up documentation builds by excluding indirect\n+        // private dependencies that cannot be used by readers of the docs.\n+        let should_doc_dep = if public_deps_enabled && !is_root {\n+            state.resolve().is_public_dep(unit.pkg.package_id(), id)\n+        } else {\n+            true\n+        };",
+        "comment_created_at": "2026-03-10T16:14:01+00:00",
+        "comment_author": "epage",
+        "comment_body": "Positive logic is usually easier to read than negative logic and `public_deps_enabled` is the transient input to this, so I would do:\n\n```suggestion\n        let should_doc_dep = if is_root || !public_deps_enabled {\n            true\n        } else {\n            state.resolve().is_public_dep(unit.pkg.package_id(), id)\n        };\n```",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "2913142845",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 16603,
+        "pr_file": "src/cargo/core/compiler/unit_dependencies.rs",
+        "discussion_id": "2912894659",
+        "commented_code": "@@ -658,7 +667,20 @@ fn compute_deps_doc(\n             IS_NO_ARTIFACT_DEP,\n         )?;\n         ret.push(lib_unit_dep);\n-        if dep_lib.documented() && state.intent.wants_deps_docs() {\n+\n+        // Decide whether to document this dependency.\n+        // When public-dependency is enabled, only document:\n+        // - Direct dependencies of workspace members\n+        // - Public dependencies (recursively)\n+        // This dramatically speeds up documentation builds by excluding indirect\n+        // private dependencies that cannot be used by readers of the docs.\n+        let should_doc_dep = if public_deps_enabled && !is_root {\n+            state.resolve().is_public_dep(unit.pkg.package_id(), id)\n+        } else {\n+            true\n+        };",
+        "comment_created_at": "2026-03-10T16:55:23+00:00",
+        "comment_author": "ojuschugh1",
+        "comment_body": "Done.",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "4099234117",
+    "pr_number": 17515,
+    "pr_file": "src/compiler/unused_deps.rs",
+    "created_at": "2026-09-24T22:45:22+00:00",
+    "commented_code": ");\n                 continue;\n             }\n+            let sibling_targets = root.pkg.targets();\n+            if dep_kind == DepKind::Normal\n+                && !root.target.is_lib()\n+                && sibling_targets.iter().any(|target| target.is_lib())\n+                // don't bother walking all units if all libs are linkable\n+                && !sibling_targets.iter().any(|target| target.is_linkable())\n+                && !bcx.unit_graph.keys().any(|unit| {\n+                    unit.pkg.package_id() == pkg_id\n+                        && unit.target.is_lib()\n+                        && matches!(\n+                            unit.mode,\n+                            CompileMode::Build | CompileMode::Check { test: false }\n+                        )\n+                })",
+    "repo_full_name": "rust-lang/cargo",
+    "discussion_comments": [
+      {
+        "comment_id": "4099234117",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 17515,
+        "pr_file": "src/compiler/unused_deps.rs",
+        "discussion_id": "4099234117",
+        "commented_code": "@@ -58,6 +58,29 @@ impl UnusedDepState {\n                 );\n                 continue;\n             }\n+            let sibling_targets = root.pkg.targets();\n+            if dep_kind == DepKind::Normal\n+                && !root.target.is_lib()\n+                && sibling_targets.iter().any(|target| target.is_lib())\n+                // don't bother walking all units if all libs are linkable\n+                && !sibling_targets.iter().any(|target| target.is_linkable())\n+                && !bcx.unit_graph.keys().any(|unit| {\n+                    unit.pkg.package_id() == pkg_id\n+                        && unit.target.is_lib()\n+                        && matches!(\n+                            unit.mode,\n+                            CompileMode::Build | CompileMode::Check { test: false }\n+                        )\n+                })",
+        "comment_created_at": "2026-09-24T22:45:22+00:00",
+        "comment_author": "weihanglo",
+        "comment_body": "It is a bit not easy to wrap all of these in my head. \n\n1. `dep_kind == DepKind::Normal` implies it could be bin (in any mode) or lib (not in test mode), and `!root.target.is_lib()` implies we only look at bin?\n2. And then we check if sibiling targets is non linkable libs (e.g. staticlib)\n3. And we check whether this package's lib is compiled elsewhere in a mode using normal deps. If it isn't (like `cargo test` doesn't compile staticlib as lib at all) then we give up checking this bin's extern crates \n\nAm I understanding right?\n\n*[View changes since the review](https://triagebot.infra.rust-lang.org/gh-changes-since/rust-lang/cargo/17515/694054f34bcb04025b16d0eaf075038c0e58a15d..12047ad140ab9f0f02712ad08d01180f4ad0e66f)*",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "4099339487",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 17515,
+        "pr_file": "src/compiler/unused_deps.rs",
+        "discussion_id": "4099234117",
+        "commented_code": "@@ -58,6 +58,29 @@ impl UnusedDepState {\n                 );\n                 continue;\n             }\n+            let sibling_targets = root.pkg.targets();\n+            if dep_kind == DepKind::Normal\n+                && !root.target.is_lib()\n+                && sibling_targets.iter().any(|target| target.is_lib())\n+                // don't bother walking all units if all libs are linkable\n+                && !sibling_targets.iter().any(|target| target.is_linkable())\n+                && !bcx.unit_graph.keys().any(|unit| {\n+                    unit.pkg.package_id() == pkg_id\n+                        && unit.target.is_lib()\n+                        && matches!(\n+                            unit.mode,\n+                            CompileMode::Build | CompileMode::Check { test: false }\n+                        )\n+                })",
+        "comment_created_at": "2026-09-24T23:02:22+00:00",
+        "comment_author": "weihanglo",
+        "comment_body": "I am trying to think a way to make this more obvious. Too many conditions in one if \ud83d\ude25.",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "4099533197",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 17515,
+        "pr_file": "src/compiler/unused_deps.rs",
+        "discussion_id": "4099234117",
+        "commented_code": "@@ -58,6 +58,29 @@ impl UnusedDepState {\n                 );\n                 continue;\n             }\n+            let sibling_targets = root.pkg.targets();\n+            if dep_kind == DepKind::Normal\n+                && !root.target.is_lib()\n+                && sibling_targets.iter().any(|target| target.is_lib())\n+                // don't bother walking all units if all libs are linkable\n+                && !sibling_targets.iter().any(|target| target.is_linkable())\n+                && !bcx.unit_graph.keys().any(|unit| {\n+                    unit.pkg.package_id() == pkg_id\n+                        && unit.target.is_lib()\n+                        && matches!(\n+                            unit.mode,\n+                            CompileMode::Build | CompileMode::Check { test: false }\n+                        )\n+                })",
+        "comment_created_at": "2026-09-24T23:34:00+00:00",
+        "comment_author": "epage",
+        "comment_body": "Part of them is short circuiting, so I didn't put them in variables. Functions seemed to verbose.\n\nJust now thinking about it, I could use closures.",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "4099643657",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 17515,
+        "pr_file": "src/compiler/unused_deps.rs",
+        "discussion_id": "4099234117",
+        "commented_code": "@@ -58,6 +58,29 @@ impl UnusedDepState {\n                 );\n                 continue;\n             }\n+            let sibling_targets = root.pkg.targets();\n+            if dep_kind == DepKind::Normal\n+                && !root.target.is_lib()\n+                && sibling_targets.iter().any(|target| target.is_lib())\n+                // don't bother walking all units if all libs are linkable\n+                && !sibling_targets.iter().any(|target| target.is_linkable())\n+                && !bcx.unit_graph.keys().any(|unit| {\n+                    unit.pkg.package_id() == pkg_id\n+                        && unit.target.is_lib()\n+                        && matches!(\n+                            unit.mode,\n+                            CompileMode::Build | CompileMode::Check { test: false }\n+                        )\n+                })",
+        "comment_created_at": "2026-09-24T23:50:45+00:00",
+        "comment_author": "weihanglo",
+        "comment_body": "Like, my immediate thought on `1.` was that why we can't just `target.is_bin()`. I guess probably we want to keep the unused lint model local. There are some underlying thinking more than the code looks like  I feel like.",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "4099681158",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 17515,
+        "pr_file": "src/compiler/unused_deps.rs",
+        "discussion_id": "4099234117",
+        "commented_code": "@@ -58,6 +58,29 @@ impl UnusedDepState {\n                 );\n                 continue;\n             }\n+            let sibling_targets = root.pkg.targets();\n+            if dep_kind == DepKind::Normal\n+                && !root.target.is_lib()\n+                && sibling_targets.iter().any(|target| target.is_lib())\n+                // don't bother walking all units if all libs are linkable\n+                && !sibling_targets.iter().any(|target| target.is_linkable())\n+                && !bcx.unit_graph.keys().any(|unit| {\n+                    unit.pkg.package_id() == pkg_id\n+                        && unit.target.is_lib()\n+                        && matches!(\n+                            unit.mode,\n+                            CompileMode::Build | CompileMode::Check { test: false }\n+                        )\n+                })",
+        "comment_created_at": "2026-09-24T23:56:55+00:00",
+        "comment_author": "epage",
+        "comment_body": "That was my paranoia. I think it is also more technically correct. If any target that uses normal deps is present, we want to look at the non-lib ones because the libs are the problem. Bin is likely the same as non-lib but non-lib feels more semantically meaningful to me",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "4099762958",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 17515,
+        "pr_file": "src/compiler/unused_deps.rs",
+        "discussion_id": "4099234117",
+        "commented_code": "@@ -58,6 +58,29 @@ impl UnusedDepState {\n                 );\n                 continue;\n             }\n+            let sibling_targets = root.pkg.targets();\n+            if dep_kind == DepKind::Normal\n+                && !root.target.is_lib()\n+                && sibling_targets.iter().any(|target| target.is_lib())\n+                // don't bother walking all units if all libs are linkable\n+                && !sibling_targets.iter().any(|target| target.is_linkable())\n+                && !bcx.unit_graph.keys().any(|unit| {\n+                    unit.pkg.package_id() == pkg_id\n+                        && unit.target.is_lib()\n+                        && matches!(\n+                            unit.mode,\n+                            CompileMode::Build | CompileMode::Check { test: false }\n+                        )\n+                })",
+        "comment_created_at": "2026-09-25T00:13:31+00:00",
+        "comment_author": "epage",
+        "comment_body": "Added the closures and a comment. Does this help?",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "4099776612",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 17515,
+        "pr_file": "src/compiler/unused_deps.rs",
+        "discussion_id": "4099234117",
+        "commented_code": "@@ -58,6 +58,29 @@ impl UnusedDepState {\n                 );\n                 continue;\n             }\n+            let sibling_targets = root.pkg.targets();\n+            if dep_kind == DepKind::Normal\n+                && !root.target.is_lib()\n+                && sibling_targets.iter().any(|target| target.is_lib())\n+                // don't bother walking all units if all libs are linkable\n+                && !sibling_targets.iter().any(|target| target.is_linkable())\n+                && !bcx.unit_graph.keys().any(|unit| {\n+                    unit.pkg.package_id() == pkg_id\n+                        && unit.target.is_lib()\n+                        && matches!(\n+                            unit.mode,\n+                            CompileMode::Build | CompileMode::Check { test: false }\n+                        )\n+                })",
+        "comment_created_at": "2026-09-25T00:15:59+00:00",
+        "comment_author": "weihanglo",
+        "comment_body": "Awesome. Thanks! \n\nAnd anyway we have some context here in PR review.",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "3123673737",
+    "pr_number": 16927,
+    "pr_file": "src/cargo/core/resolver/errors.rs",
+    "created_at": "2026-04-22T11:45:12+00:00",
+    "commented_code": "\"\nnote: perhaps a crate was updated and forgotten to be re-vendored?\"\n             );\n         }\n-    } else if let Some(name_candidates) = alt_names(registry, dep) {\n-        let name_candidates = match name_candidates {\n-            Ok(c) => c,\n-            Err(e) => return to_resolve_err(e),\n-        };\n-        let _ = writeln!(\n-            &mut msg,\n-            \"no matching package named `{}` found\",\n-            dep.package_name()\n-        );\n+    } else {\n+        let mut is_handled_custom_path_error = false;\n+\n+        if dep.source_id().is_path() {\n+            if let Some(gctx) = gctx {\n+                let path = dep.source_id().url().to_file_path().unwrap();\n+                let mut src =\n+                    crate::sources::RecursivePathSource::new(&path, dep.source_id(), gctx);\n+\n+                if let Ok(packages) = src.read_packages() {\n+                    if !packages.is_empty() {",
+    "repo_full_name": "rust-lang/cargo",
+    "discussion_comments": [
+      {
+        "comment_id": "3123673737",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 16927,
+        "pr_file": "src/cargo/core/resolver/errors.rs",
+        "discussion_id": "3123673737",
+        "commented_code": "@@ -360,56 +361,145 @@ pub(super) fn activation_error(\n                 \"\\nnote: perhaps a crate was updated and forgotten to be re-vendored?\"\n             );\n         }\n-    } else if let Some(name_candidates) = alt_names(registry, dep) {\n-        let name_candidates = match name_candidates {\n-            Ok(c) => c,\n-            Err(e) => return to_resolve_err(e),\n-        };\n-        let _ = writeln!(\n-            &mut msg,\n-            \"no matching package named `{}` found\",\n-            dep.package_name()\n-        );\n+    } else {\n+        let mut is_handled_custom_path_error = false;\n+\n+        if dep.source_id().is_path() {\n+            if let Some(gctx) = gctx {\n+                let path = dep.source_id().url().to_file_path().unwrap();\n+                let mut src =\n+                    crate::sources::RecursivePathSource::new(&path, dep.source_id(), gctx);\n+\n+                if let Ok(packages) = src.read_packages() {\n+                    if !packages.is_empty() {",
+        "comment_created_at": "2026-04-22T11:45:12+00:00",
+        "comment_author": "epage",
+        "comment_body": "This is pretty deeply nested. I wonder if there is a better path for this.",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "3130827512",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 16927,
+        "pr_file": "src/cargo/core/resolver/errors.rs",
+        "discussion_id": "3123673737",
+        "commented_code": "@@ -360,56 +361,145 @@ pub(super) fn activation_error(\n                 \"\\nnote: perhaps a crate was updated and forgotten to be re-vendored?\"\n             );\n         }\n-    } else if let Some(name_candidates) = alt_names(registry, dep) {\n-        let name_candidates = match name_candidates {\n-            Ok(c) => c,\n-            Err(e) => return to_resolve_err(e),\n-        };\n-        let _ = writeln!(\n-            &mut msg,\n-            \"no matching package named `{}` found\",\n-            dep.package_name()\n-        );\n+    } else {\n+        let mut is_handled_custom_path_error = false;\n+\n+        if dep.source_id().is_path() {\n+            if let Some(gctx) = gctx {\n+                let path = dep.source_id().url().to_file_path().unwrap();\n+                let mut src =\n+                    crate::sources::RecursivePathSource::new(&path, dep.source_id(), gctx);\n+\n+                if let Ok(packages) = src.read_packages() {\n+                    if !packages.is_empty() {",
+        "comment_created_at": "2026-04-23T12:40:43+00:00",
+        "comment_author": "raushan728",
+        "comment_body": "This nesting has been refactored the logic is now extracted into a \r\nstandalone helper function `activation_error_path_hints` which returns \r\nearly with `false` for each guard condition, eliminating the deep nesting. \r\nThe call site in `activation_error` is now a single line.",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "3123680816",
+    "pr_number": 16927,
+    "pr_file": "src/cargo/core/resolver/errors.rs",
+    "created_at": "2026-04-22T11:46:34+00:00",
+    "commented_code": "\"\nnote: perhaps a crate was updated and forgotten to be re-vendored?\"\n             );\n         }\n-    } else if let Some(name_candidates) = alt_names(registry, dep) {\n-        let name_candidates = match name_candidates {\n-            Ok(c) => c,\n-            Err(e) => return to_resolve_err(e),\n-        };\n-        let _ = writeln!(\n-            &mut msg,\n-            \"no matching package named `{}` found\",\n-            dep.package_name()\n-        );\n+    } else {\n+        let mut is_handled_custom_path_error = false;\n+\n+        if dep.source_id().is_path() {\n+            if let Some(gctx) = gctx {\n+                let path = dep.source_id().url().to_file_path().unwrap();\n+                let mut src =\n+                    crate::sources::RecursivePathSource::new(&path, dep.source_id(), gctx);\n+\n+                if let Ok(packages) = src.read_packages() {\n+                    if !packages.is_empty() {\n+                        let rel_path = |p: &Path| -> String {\n+                            let rel = p.strip_prefix(gctx.cwd()).unwrap_or(p);\n+                            let mut s = rel.to_string_lossy().replace('\\\\', \"/\");\n+                            if s.is_empty() {\n+                                s.push('.');\n+                            }\n+                            if !s.ends_with('/') {\n+                                s.push('/');\n+                            }\n+                            s\n+                        };\n+                        is_handled_custom_path_error = true;\n+                        let _ = writeln!(\n+                            &mut msg,\n+                            \"no matching package named `{}` found at `{}`\nnote: required by {}\",\n+                            dep.package_name(),\n+                            rel_path(&path),\n+                            describe_path_in_context(resolver_ctx, &parent.package_id())\n+                        );\n \n-        let mut names = name_candidates\n-            .iter()\n-            .take(3)\n-            .map(|c| c.1.name().as_str())\n-            .collect::<Vec<_>>();\n-        if name_candidates.len() > 3 {\n-            names.push(\"...\");\n+                        let mut hints_added = false;\n+                        let mut found_dir = None;\n+                        let mut names_found = vec![];\n+\n+                        for pkg in &packages {\n+                            let p_name = pkg.name().as_str();\n+                            if p_name == dep.package_name().as_str() {\n+                                let _ = writeln!(",
+    "repo_full_name": "rust-lang/cargo",
+    "discussion_comments": [
+      {
+        "comment_id": "3123680816",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 16927,
+        "pr_file": "src/cargo/core/resolver/errors.rs",
+        "discussion_id": "3123680816",
+        "commented_code": "@@ -360,56 +361,145 @@ pub(super) fn activation_error(\n                 \"\\nnote: perhaps a crate was updated and forgotten to be re-vendored?\"\n             );\n         }\n-    } else if let Some(name_candidates) = alt_names(registry, dep) {\n-        let name_candidates = match name_candidates {\n-            Ok(c) => c,\n-            Err(e) => return to_resolve_err(e),\n-        };\n-        let _ = writeln!(\n-            &mut msg,\n-            \"no matching package named `{}` found\",\n-            dep.package_name()\n-        );\n+    } else {\n+        let mut is_handled_custom_path_error = false;\n+\n+        if dep.source_id().is_path() {\n+            if let Some(gctx) = gctx {\n+                let path = dep.source_id().url().to_file_path().unwrap();\n+                let mut src =\n+                    crate::sources::RecursivePathSource::new(&path, dep.source_id(), gctx);\n+\n+                if let Ok(packages) = src.read_packages() {\n+                    if !packages.is_empty() {\n+                        let rel_path = |p: &Path| -> String {\n+                            let rel = p.strip_prefix(gctx.cwd()).unwrap_or(p);\n+                            let mut s = rel.to_string_lossy().replace('\\\\', \"/\");\n+                            if s.is_empty() {\n+                                s.push('.');\n+                            }\n+                            if !s.ends_with('/') {\n+                                s.push('/');\n+                            }\n+                            s\n+                        };\n+                        is_handled_custom_path_error = true;\n+                        let _ = writeln!(\n+                            &mut msg,\n+                            \"no matching package named `{}` found at `{}`\\nnote: required by {}\",\n+                            dep.package_name(),\n+                            rel_path(&path),\n+                            describe_path_in_context(resolver_ctx, &parent.package_id())\n+                        );\n \n-        let mut names = name_candidates\n-            .iter()\n-            .take(3)\n-            .map(|c| c.1.name().as_str())\n-            .collect::<Vec<_>>();\n-        if name_candidates.len() > 3 {\n-            names.push(\"...\");\n+                        let mut hints_added = false;\n+                        let mut found_dir = None;\n+                        let mut names_found = vec![];\n+\n+                        for pkg in &packages {\n+                            let p_name = pkg.name().as_str();\n+                            if p_name == dep.package_name().as_str() {\n+                                let _ = writeln!(",
+        "comment_created_at": "2026-04-22T11:46:34+00:00",
+        "comment_author": "epage",
+        "comment_body": "Should we be consistent in where we write the hints?",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "3130769538",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 16927,
+        "pr_file": "src/cargo/core/resolver/errors.rs",
+        "discussion_id": "3123680816",
+        "commented_code": "@@ -360,56 +361,145 @@ pub(super) fn activation_error(\n                 \"\\nnote: perhaps a crate was updated and forgotten to be re-vendored?\"\n             );\n         }\n-    } else if let Some(name_candidates) = alt_names(registry, dep) {\n-        let name_candidates = match name_candidates {\n-            Ok(c) => c,\n-            Err(e) => return to_resolve_err(e),\n-        };\n-        let _ = writeln!(\n-            &mut msg,\n-            \"no matching package named `{}` found\",\n-            dep.package_name()\n-        );\n+    } else {\n+        let mut is_handled_custom_path_error = false;\n+\n+        if dep.source_id().is_path() {\n+            if let Some(gctx) = gctx {\n+                let path = dep.source_id().url().to_file_path().unwrap();\n+                let mut src =\n+                    crate::sources::RecursivePathSource::new(&path, dep.source_id(), gctx);\n+\n+                if let Ok(packages) = src.read_packages() {\n+                    if !packages.is_empty() {\n+                        let rel_path = |p: &Path| -> String {\n+                            let rel = p.strip_prefix(gctx.cwd()).unwrap_or(p);\n+                            let mut s = rel.to_string_lossy().replace('\\\\', \"/\");\n+                            if s.is_empty() {\n+                                s.push('.');\n+                            }\n+                            if !s.ends_with('/') {\n+                                s.push('/');\n+                            }\n+                            s\n+                        };\n+                        is_handled_custom_path_error = true;\n+                        let _ = writeln!(\n+                            &mut msg,\n+                            \"no matching package named `{}` found at `{}`\\nnote: required by {}\",\n+                            dep.package_name(),\n+                            rel_path(&path),\n+                            describe_path_in_context(resolver_ctx, &parent.package_id())\n+                        );\n \n-        let mut names = name_candidates\n-            .iter()\n-            .take(3)\n-            .map(|c| c.1.name().as_str())\n-            .collect::<Vec<_>>();\n-        if name_candidates.len() > 3 {\n-            names.push(\"...\");\n+                        let mut hints_added = false;\n+                        let mut found_dir = None;\n+                        let mut names_found = vec![];\n+\n+                        for pkg in &packages {\n+                            let p_name = pkg.name().as_str();\n+                            if p_name == dep.package_name().as_str() {\n+                                let _ = writeln!(",
+        "comment_created_at": "2026-04-23T12:30:40+00:00",
+        "comment_author": "raushan728",
+        "comment_body": "all hints now consistently written to hints buffer only",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "3131479945",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 16927,
+        "pr_file": "src/cargo/core/resolver/errors.rs",
+        "discussion_id": "3123680816",
+        "commented_code": "@@ -360,56 +361,145 @@ pub(super) fn activation_error(\n                 \"\\nnote: perhaps a crate was updated and forgotten to be re-vendored?\"\n             );\n         }\n-    } else if let Some(name_candidates) = alt_names(registry, dep) {\n-        let name_candidates = match name_candidates {\n-            Ok(c) => c,\n-            Err(e) => return to_resolve_err(e),\n-        };\n-        let _ = writeln!(\n-            &mut msg,\n-            \"no matching package named `{}` found\",\n-            dep.package_name()\n-        );\n+    } else {\n+        let mut is_handled_custom_path_error = false;\n+\n+        if dep.source_id().is_path() {\n+            if let Some(gctx) = gctx {\n+                let path = dep.source_id().url().to_file_path().unwrap();\n+                let mut src =\n+                    crate::sources::RecursivePathSource::new(&path, dep.source_id(), gctx);\n+\n+                if let Ok(packages) = src.read_packages() {\n+                    if !packages.is_empty() {\n+                        let rel_path = |p: &Path| -> String {\n+                            let rel = p.strip_prefix(gctx.cwd()).unwrap_or(p);\n+                            let mut s = rel.to_string_lossy().replace('\\\\', \"/\");\n+                            if s.is_empty() {\n+                                s.push('.');\n+                            }\n+                            if !s.ends_with('/') {\n+                                s.push('/');\n+                            }\n+                            s\n+                        };\n+                        is_handled_custom_path_error = true;\n+                        let _ = writeln!(\n+                            &mut msg,\n+                            \"no matching package named `{}` found at `{}`\\nnote: required by {}\",\n+                            dep.package_name(),\n+                            rel_path(&path),\n+                            describe_path_in_context(resolver_ctx, &parent.package_id())\n+                        );\n \n-        let mut names = name_candidates\n-            .iter()\n-            .take(3)\n-            .map(|c| c.1.name().as_str())\n-            .collect::<Vec<_>>();\n-        if name_candidates.len() > 3 {\n-            names.push(\"...\");\n+                        let mut hints_added = false;\n+                        let mut found_dir = None;\n+                        let mut names_found = vec![];\n+\n+                        for pkg in &packages {\n+                            let p_name = pkg.name().as_str();\n+                            if p_name == dep.package_name().as_str() {\n+                                let _ = writeln!(",
+        "comment_created_at": "2026-04-23T14:17:31+00:00",
+        "comment_author": "epage",
+        "comment_body": "That wasn't what I meant.  You have a loop for searching for items.  In some  cases it directly creates the hint and in some it handles it afterwards.",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "3135727782",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 16927,
+        "pr_file": "src/cargo/core/resolver/errors.rs",
+        "discussion_id": "3123680816",
+        "commented_code": "@@ -360,56 +361,145 @@ pub(super) fn activation_error(\n                 \"\\nnote: perhaps a crate was updated and forgotten to be re-vendored?\"\n             );\n         }\n-    } else if let Some(name_candidates) = alt_names(registry, dep) {\n-        let name_candidates = match name_candidates {\n-            Ok(c) => c,\n-            Err(e) => return to_resolve_err(e),\n-        };\n-        let _ = writeln!(\n-            &mut msg,\n-            \"no matching package named `{}` found\",\n-            dep.package_name()\n-        );\n+    } else {\n+        let mut is_handled_custom_path_error = false;\n+\n+        if dep.source_id().is_path() {\n+            if let Some(gctx) = gctx {\n+                let path = dep.source_id().url().to_file_path().unwrap();\n+                let mut src =\n+                    crate::sources::RecursivePathSource::new(&path, dep.source_id(), gctx);\n+\n+                if let Ok(packages) = src.read_packages() {\n+                    if !packages.is_empty() {\n+                        let rel_path = |p: &Path| -> String {\n+                            let rel = p.strip_prefix(gctx.cwd()).unwrap_or(p);\n+                            let mut s = rel.to_string_lossy().replace('\\\\', \"/\");\n+                            if s.is_empty() {\n+                                s.push('.');\n+                            }\n+                            if !s.ends_with('/') {\n+                                s.push('/');\n+                            }\n+                            s\n+                        };\n+                        is_handled_custom_path_error = true;\n+                        let _ = writeln!(\n+                            &mut msg,\n+                            \"no matching package named `{}` found at `{}`\\nnote: required by {}\",\n+                            dep.package_name(),\n+                            rel_path(&path),\n+                            describe_path_in_context(resolver_ctx, &parent.package_id())\n+                        );\n \n-        let mut names = name_candidates\n-            .iter()\n-            .take(3)\n-            .map(|c| c.1.name().as_str())\n-            .collect::<Vec<_>>();\n-        if name_candidates.len() > 3 {\n-            names.push(\"...\");\n+                        let mut hints_added = false;\n+                        let mut found_dir = None;\n+                        let mut names_found = vec![];\n+\n+                        for pkg in &packages {\n+                            let p_name = pkg.name().as_str();\n+                            if p_name == dep.package_name().as_str() {\n+                                let _ = writeln!(",
+        "comment_created_at": "2026-04-24T05:54:12+00:00",
+        "comment_author": "raushan728",
+        "comment_body": "Fixed - the loop now only collects data (`exact_match`, `found_dir`, \r\n`names_found`) and all hints are written after the loop ends.",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "3131467184",
+    "pr_number": 16927,
+    "pr_file": "src/cargo/core/resolver/errors.rs",
+    "created_at": "2026-04-23T14:15:44+00:00",
+    "commented_code": "\"\nnote: perhaps a crate was updated and forgotten to be re-vendored?\"\n             );\n         }\n-    } else if let Some(name_candidates) = alt_names(registry, dep) {\n-        let name_candidates = match name_candidates {\n-            Ok(c) => c,\n-            Err(e) => return to_resolve_err(e),\n-        };\n-        let _ = writeln!(\n-            &mut msg,\n-            \"no matching package named `{}` found\",\n-            dep.package_name()\n-        );\n+    } else {\n+        if activation_error_path_hints(dep, parent, gctx, resolver_ctx, &mut msg, &mut hints) {",
+    "repo_full_name": "rust-lang/cargo",
+    "discussion_comments": [
+      {
+        "comment_id": "3131467184",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 16927,
+        "pr_file": "src/cargo/core/resolver/errors.rs",
+        "discussion_id": "3131467184",
+        "commented_code": "@@ -360,56 +363,68 @@ pub(super) fn activation_error(\n                 \"\\nnote: perhaps a crate was updated and forgotten to be re-vendored?\"\n             );\n         }\n-    } else if let Some(name_candidates) = alt_names(registry, dep) {\n-        let name_candidates = match name_candidates {\n-            Ok(c) => c,\n-            Err(e) => return to_resolve_err(e),\n-        };\n-        let _ = writeln!(\n-            &mut msg,\n-            \"no matching package named `{}` found\",\n-            dep.package_name()\n-        );\n+    } else {\n+        if activation_error_path_hints(dep, parent, gctx, resolver_ctx, &mut msg, &mut hints) {",
+        "comment_created_at": "2026-04-23T14:15:44+00:00",
+        "comment_author": "epage",
+        "comment_body": "If you make a function just for getting the recursive path source packages, you can keep the existing `else-if` pattern by having an `} else if let Some(path_packages) = alt_paths(...)? {` which I think will make this a bit cleaner / easier to follow\n\n*[View changes since the review](https://triagebot.infra.rust-lang.org/gh-changes-since/rust-lang/cargo/16927/c5efee4513daa27b0852fe2430472a38a83adb7e..bacfa17020778d895f71b9ebb909e8958d904a15)*",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "3135738097",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 16927,
+        "pr_file": "src/cargo/core/resolver/errors.rs",
+        "discussion_id": "3131467184",
+        "commented_code": "@@ -360,56 +363,68 @@ pub(super) fn activation_error(\n                 \"\\nnote: perhaps a crate was updated and forgotten to be re-vendored?\"\n             );\n         }\n-    } else if let Some(name_candidates) = alt_names(registry, dep) {\n-        let name_candidates = match name_candidates {\n-            Ok(c) => c,\n-            Err(e) => return to_resolve_err(e),\n-        };\n-        let _ = writeln!(\n-            &mut msg,\n-            \"no matching package named `{}` found\",\n-            dep.package_name()\n-        );\n+    } else {\n+        if activation_error_path_hints(dep, parent, gctx, resolver_ctx, &mut msg, &mut hints) {",
+        "comment_created_at": "2026-04-24T05:57:09+00:00",
+        "comment_author": "raushan728",
+        "comment_body": "Fixed - extracted `alt_paths()` function and using \r\n`} else if let Some(packages) = alt_paths(dep, gctx) {` pattern.",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "1779095826",
+    "pr_number": 14581,
+    "pr_file": "src/cargo/core/compiler/build_context/target_info.rs",
+    "created_at": "2024-09-27T20:02:39+00:00",
+    "commented_code": "res\n             };\n \n-            let cfg = lines\n-                .map(|line| Ok(Cfg::from_str(line)?))\n-                .filter(TargetInfo::not_user_specific_cfg)\n-                .collect::<CargoResult<Vec<_>>>()\n-                .with_context(|| {\n-                    format!(\n-                        \"failed to parse the cfg from `rustc --print=cfg`, got:\n{}\",\n-                        output\n-                    )\n-                })?;\n+            let cfg = {\n+                let mut res = Vec::new();\n+                loop {\n+                    match lines.next() {",
+    "repo_full_name": "rust-lang/cargo",
+    "discussion_comments": [
+      {
+        "comment_id": "1779095826",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 14581,
+        "pr_file": "src/cargo/core/compiler/build_context/target_info.rs",
+        "discussion_id": "1779095826",
+        "commented_code": "@@ -253,16 +253,29 @@ impl TargetInfo {\n                 res\n             };\n \n-            let cfg = lines\n-                .map(|line| Ok(Cfg::from_str(line)?))\n-                .filter(TargetInfo::not_user_specific_cfg)\n-                .collect::<CargoResult<Vec<_>>>()\n-                .with_context(|| {\n-                    format!(\n-                        \"failed to parse the cfg from `rustc --print=cfg`, got:\\n{}\",\n-                        output\n-                    )\n-                })?;\n+            let cfg = {\n+                let mut res = Vec::new();\n+                loop {\n+                    match lines.next() {",
+        "comment_created_at": "2024-09-27T20:02:39+00:00",
+        "comment_author": "epage",
+        "comment_body": "I think\r\n```rust\r\nwhile let Some(line) = lines.next() {\r\n}\r\nif res.is_empty() {\r\n}\r\n```\r\nwould be clearer in intent and reduce rightward shift",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "1779159467",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 14581,
+        "pr_file": "src/cargo/core/compiler/build_context/target_info.rs",
+        "discussion_id": "1779095826",
+        "commented_code": "@@ -253,16 +253,29 @@ impl TargetInfo {\n                 res\n             };\n \n-            let cfg = lines\n-                .map(|line| Ok(Cfg::from_str(line)?))\n-                .filter(TargetInfo::not_user_specific_cfg)\n-                .collect::<CargoResult<Vec<_>>>()\n-                .with_context(|| {\n-                    format!(\n-                        \"failed to parse the cfg from `rustc --print=cfg`, got:\\n{}\",\n-                        output\n-                    )\n-                })?;\n+            let cfg = {\n+                let mut res = Vec::new();\n+                loop {\n+                    match lines.next() {",
+        "comment_created_at": "2024-09-27T21:03:43+00:00",
+        "comment_author": "epage",
+        "comment_body": "In the wider context of how this is parsing, I guess the current structure makes sense.",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "1779113493",
+    "pr_number": 14581,
+    "pr_file": "src/cargo/util/lints.rs",
+    "created_at": "2024-09-27T20:21:02+00:00",
+    "commented_code": "Ok(())\n }\n \n+pub fn unexpected_target_cfgs(\n+    ws: &Workspace<'_>,\n+    pkg: &Package,\n+    path: &Path,\n+    error_count: &mut usize,\n+    gctx: &GlobalContext,\n+) -> CargoResult<()> {\n+    fn warn_on_unexpected_cfgs(",
+    "repo_full_name": "rust-lang/cargo",
+    "discussion_comments": [
+      {
+        "comment_id": "1779113493",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 14581,
+        "pr_file": "src/cargo/util/lints.rs",
+        "discussion_id": "1779113493",
+        "commented_code": "@@ -880,6 +882,111 @@ pub fn unused_dependencies(\n     Ok(())\n }\n \n+pub fn unexpected_target_cfgs(\n+    ws: &Workspace<'_>,\n+    pkg: &Package,\n+    path: &Path,\n+    error_count: &mut usize,\n+    gctx: &GlobalContext,\n+) -> CargoResult<()> {\n+    fn warn_on_unexpected_cfgs(",
+        "comment_created_at": "2024-09-27T20:21:02+00:00",
+        "comment_author": "epage",
+        "comment_body": "Stylistically, we are not using inner function for any of our other lints that do similar processing and ... that argument is a big red flag to me.",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "1779205068",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 14581,
+        "pr_file": "src/cargo/util/lints.rs",
+        "discussion_id": "1779113493",
+        "commented_code": "@@ -880,6 +882,111 @@ pub fn unused_dependencies(\n     Ok(())\n }\n \n+pub fn unexpected_target_cfgs(\n+    ws: &Workspace<'_>,\n+    pkg: &Package,\n+    path: &Path,\n+    error_count: &mut usize,\n+    gctx: &GlobalContext,\n+) -> CargoResult<()> {\n+    fn warn_on_unexpected_cfgs(",
+        "comment_created_at": "2024-09-27T21:48:51+00:00",
+        "comment_author": "Urgau",
+        "comment_body": "Yeah, I also realized that none of the lints are using inner functions, but putting this function at the same level felt even weirder. What about putting all of this logic in a submodule?",
+        "pr_file_module": null
+      }
+    ]
+  }
+]

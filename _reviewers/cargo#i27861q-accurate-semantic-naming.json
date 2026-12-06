@@ -1,0 +1,530 @@
+[
+  {
+    "discussion_id": "4590129732",
+    "pr_number": 17512,
+    "pr_file": "src/compiler/shared_storage.rs",
+    "created_at": "2026-11-16T18:59:54+00:00",
+    "commented_code": "+use std::fs::File;\n+use std::io::ErrorKind;\n+use std::path::{Path, PathBuf};\n+\n+use anyhow::bail;\n+use blake3::Hash;\n+use cargo_util::paths::create_dir_all;\n+use filetime::FileTime;\n+use tracing::{instrument, trace};\n+\n+use crate::CargoResult;\n+use crate::compiler::layout::SharedStorageLayout;\n+\n+pub struct SharedStorage {\n+    layout: SharedStorageLayout,\n+    force_hardlink: bool,\n+}\n+\n+impl SharedStorage {\n+    pub fn new(root: PathBuf, build_dir: &Path) -> CargoResult<Self> {\n+        create_dir_all(&root)?;\n+\n+        if !is_same_filesystem(&root, build_dir).unwrap_or(false) {\n+            bail!(\"blob storage and build-dir are on different file systems\")\n+        }\n+\n+        #[expect(\n+            clippy::disallowed_methods,\n+            reason = \"testing only, no reason for config support\"\n+        )]\n+        let force_hardlink =\n+            std::env::var_os(\"__CARGO_TEST_SHARED_STORAGE_FORCE_HARDLINK\").is_some();\n+\n+        Ok(Self {\n+            layout: SharedStorageLayout::new(&root),\n+            force_hardlink,\n+        })\n+    }\n+\n+    pub fn insert_or_dedup_out_dir(&self, out_dir: &Path) -> CargoResult<()> {\n+        for entry in walkdir::WalkDir::new(out_dir) {\n+            let Ok(entry) = entry else {\n+                continue;\n+            };\n+            if entry.file_type().is_file() {\n+                let hash = self.insert_or_dedup(entry.path())?;\n+                trace!(path = ?entry.path(), hash = hash.to_hex().to_string(), \"inserted file into blob storage\");\n+            }\n+        }\n+\n+        Ok(())\n+    }\n+\n+    /// Inserts or deduplicates a file already in blob storage.\n+    ///\n+    /// This function will prefer reflink if available on the current filesystem but fallback to\n+    /// hardlinking.\n+    fn insert_or_dedup(&self, path: &Path) -> CargoResult<Hash> {",
+    "repo_full_name": "rust-lang/cargo",
+    "discussion_comments": [
+      {
+        "comment_id": "4590129732",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 17512,
+        "pr_file": "src/compiler/shared_storage.rs",
+        "discussion_id": "4590129732",
+        "commented_code": "@@ -0,0 +1,196 @@\n+use std::fs::File;\n+use std::io::ErrorKind;\n+use std::path::{Path, PathBuf};\n+\n+use anyhow::bail;\n+use blake3::Hash;\n+use cargo_util::paths::create_dir_all;\n+use filetime::FileTime;\n+use tracing::{instrument, trace};\n+\n+use crate::CargoResult;\n+use crate::compiler::layout::SharedStorageLayout;\n+\n+pub struct SharedStorage {\n+    layout: SharedStorageLayout,\n+    force_hardlink: bool,\n+}\n+\n+impl SharedStorage {\n+    pub fn new(root: PathBuf, build_dir: &Path) -> CargoResult<Self> {\n+        create_dir_all(&root)?;\n+\n+        if !is_same_filesystem(&root, build_dir).unwrap_or(false) {\n+            bail!(\"blob storage and build-dir are on different file systems\")\n+        }\n+\n+        #[expect(\n+            clippy::disallowed_methods,\n+            reason = \"testing only, no reason for config support\"\n+        )]\n+        let force_hardlink =\n+            std::env::var_os(\"__CARGO_TEST_SHARED_STORAGE_FORCE_HARDLINK\").is_some();\n+\n+        Ok(Self {\n+            layout: SharedStorageLayout::new(&root),\n+            force_hardlink,\n+        })\n+    }\n+\n+    pub fn insert_or_dedup_out_dir(&self, out_dir: &Path) -> CargoResult<()> {\n+        for entry in walkdir::WalkDir::new(out_dir) {\n+            let Ok(entry) = entry else {\n+                continue;\n+            };\n+            if entry.file_type().is_file() {\n+                let hash = self.insert_or_dedup(entry.path())?;\n+                trace!(path = ?entry.path(), hash = hash.to_hex().to_string(), \"inserted file into blob storage\");\n+            }\n+        }\n+\n+        Ok(())\n+    }\n+\n+    /// Inserts or deduplicates a file already in blob storage.\n+    ///\n+    /// This function will prefer reflink if available on the current filesystem but fallback to\n+    /// hardlinking.\n+    fn insert_or_dedup(&self, path: &Path) -> CargoResult<Hash> {",
+        "comment_created_at": "2026-11-16T18:59:54+00:00",
+        "comment_author": "epage",
+        "comment_body": "If we have `insert_or_dedup_out_dir`, let's name this `insert_or_dedup_file`\n\n*[View changes since the review](https://triagebot.infra.rust-lang.org/gh-changes-since/rust-lang/cargo/17512/f93c676e3e7ab1aee08dc95d869700f6b99a1a20..ba24d3ebdc8adf2b8661cf3ac3bfa60d9d7d6402)*",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "4241929310",
+    "pr_number": 17524,
+    "pr_file": "src/workspace/global_cache_tracker.rs",
+    "created_at": "2026-10-11T14:27:59+00:00",
+    "commented_code": ")?;\n             Ok(())\n         }),\n+        basic_migration(\n+            \"CREATE TABLE workspace_build (\n+                workspace_manifest BLOB NOT NULL,",
+    "repo_full_name": "rust-lang/cargo",
+    "discussion_comments": [
+      {
+        "comment_id": "4241929310",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 17524,
+        "pr_file": "src/workspace/global_cache_tracker.rs",
+        "discussion_id": "4241929310",
+        "commented_code": "@@ -304,6 +313,15 @@ fn migrations() -> Vec<Migration> {\n             )?;\n             Ok(())\n         }),\n+        basic_migration(\n+            \"CREATE TABLE workspace_build (\n+                workspace_manifest BLOB NOT NULL,",
+        "comment_created_at": "2026-10-11T14:27:59+00:00",
+        "comment_author": "ranger-ross",
+        "comment_body": "should this be `workspace_manifest_path` to make the naming clear its a path. (at a quick glance, the `blob` data type makes it seem like its the manifest content being stored) ",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "4242806630",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 17524,
+        "pr_file": "src/workspace/global_cache_tracker.rs",
+        "discussion_id": "4241929310",
+        "commented_code": "@@ -304,6 +313,15 @@ fn migrations() -> Vec<Migration> {\n             )?;\n             Ok(())\n         }),\n+        basic_migration(\n+            \"CREATE TABLE workspace_build (\n+                workspace_manifest BLOB NOT NULL,",
+        "comment_created_at": "2026-10-11T19:02:01+00:00",
+        "comment_author": "0xPoe",
+        "comment_body": "Make snese. Updated.",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "3498546749",
+    "pr_number": 17148,
+    "pr_file": "src/workspace/registry.rs",
+    "created_at": "2026-06-30T12:04:08+00:00",
+    "commented_code": "/// Registers one \"locked package\" to the registry, for guiding the\n     /// dependency resolution. See [`LockedMap`] for more.\n-    pub fn register_lock(&mut self, id: PackageId, deps: Vec<PackageId>) {\n-        trace!(\"register_lock: {}\", id);\n+    pub fn register_lock(",
+    "repo_full_name": "rust-lang/cargo",
+    "discussion_comments": [
+      {
+        "comment_id": "3498546749",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 17148,
+        "pr_file": "src/workspace/registry.rs",
+        "discussion_id": "3498546749",
+        "commented_code": "@@ -289,16 +295,30 @@ impl<'gctx> PackageRegistry<'gctx> {\n \n     /// Registers one \"locked package\" to the registry, for guiding the\n     /// dependency resolution. See [`LockedMap`] for more.\n-    pub fn register_lock(&mut self, id: PackageId, deps: Vec<PackageId>) {\n-        trace!(\"register_lock: {}\", id);\n+    pub fn register_lock(",
+        "comment_created_at": "2026-06-30T12:04:08+00:00",
+        "comment_author": "epage",
+        "comment_body": "This signature feels hard to understand and get right but unsure if there is a better way.",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "3498772391",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 17148,
+        "pr_file": "src/workspace/registry.rs",
+        "discussion_id": "3498546749",
+        "commented_code": "@@ -289,16 +295,30 @@ impl<'gctx> PackageRegistry<'gctx> {\n \n     /// Registers one \"locked package\" to the registry, for guiding the\n     /// dependency resolution. See [`LockedMap`] for more.\n-    pub fn register_lock(&mut self, id: PackageId, deps: Vec<PackageId>) {\n-        trace!(\"register_lock: {}\", id);\n+    pub fn register_lock(",
+        "comment_created_at": "2026-06-30T12:42:00+00:00",
+        "comment_author": "konstin",
+        "comment_body": "We could rename `deps: Vec<PackageId>` into `locked_deps: Vec<PackageId>` here and in `LockedPackage`, would that help?",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "4464355324",
+    "pr_number": 17683,
+    "pr_file": "crates/cargo-util-schemas/src/core/crate_type.rs",
+    "created_at": "2026-11-04T06:24:55+00:00",
+    "commented_code": "\"dylib\" => CrateType::Dylib,\n             \"cdylib\" => CrateType::Cdylib,\n             \"staticlib\" => CrateType::Staticlib,\n-            \"procmacro\" => CrateType::ProcMacro,\n+            \"proc-macro\" => CrateType::ProcMacro,",
+    "repo_full_name": "rust-lang/cargo",
+    "discussion_comments": [
+      {
+        "comment_id": "4464355324",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 17683,
+        "pr_file": "crates/cargo-util-schemas/src/core/crate_type.rs",
+        "discussion_id": "4464355324",
+        "commented_code": "@@ -125,23 +128,26 @@ impl<'a> From<&'a String> for CrateType {\n             \"dylib\" => CrateType::Dylib,\n             \"cdylib\" => CrateType::Cdylib,\n             \"staticlib\" => CrateType::Staticlib,\n-            \"procmacro\" => CrateType::ProcMacro,\n+            \"proc-macro\" => CrateType::ProcMacro,",
+        "comment_created_at": "2026-11-04T06:24:55+00:00",
+        "comment_author": "anthonyjwong",
+        "comment_body": "I believe this may be a bug since it disagrees with `CrateType.as_str` and rustc:\n\n```\n% rustc --crate-type procmacro pm.rs\nerror: unknown crate type: `procmacro`, expected one of: `lib`, `rlib`, `staticlib`, `dylib`, `cdylib`, `bin`, `proc-macro`\n```\n\n*[View changes since the review](https://triagebot.infra.rust-lang.org/gh-changes-since/rust-lang/cargo/17683/24de4721844c7a4d839072bab6fb66d41c9bc1f4..837f01e9cd0530c592ca0bb8b47559a25637642d)*",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "4468204989",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 17683,
+        "pr_file": "crates/cargo-util-schemas/src/core/crate_type.rs",
+        "discussion_id": "4464355324",
+        "commented_code": "@@ -125,23 +128,26 @@ impl<'a> From<&'a String> for CrateType {\n             \"dylib\" => CrateType::Dylib,\n             \"cdylib\" => CrateType::Cdylib,\n             \"staticlib\" => CrateType::Staticlib,\n-            \"procmacro\" => CrateType::ProcMacro,\n+            \"proc-macro\" => CrateType::ProcMacro,",
+        "comment_created_at": "2026-11-04T13:39:14+00:00",
+        "comment_author": "epage",
+        "comment_body": "This should be in its own commit, maybe its own PR.\n\nI'd recommend checking out https://epage.github.io/dev/pr-style/",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "2912881305",
+    "pr_number": 16603,
+    "pr_file": "src/cargo/core/compiler/unit_dependencies.rs",
+    "created_at": "2026-03-10T16:11:44+00:00",
+    "commented_code": "// built. If we're documenting *all* libraries, then we also depend on\n     // the documentation of the library being built.\n     let mut ret = Vec::new();\n+    let is_root = state.ws.is_member(&unit.pkg);",
+    "repo_full_name": "rust-lang/cargo",
+    "discussion_comments": [
+      {
+        "comment_id": "2912881305",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 16603,
+        "pr_file": "src/cargo/core/compiler/unit_dependencies.rs",
+        "discussion_id": "2912881305",
+        "commented_code": "@@ -638,6 +637,16 @@ fn compute_deps_doc(\n     // built. If we're documenting *all* libraries, then we also depend on\n     // the documentation of the library being built.\n     let mut ret = Vec::new();\n+    let is_root = state.ws.is_member(&unit.pkg);",
+        "comment_created_at": "2026-03-10T16:11:44+00:00",
+        "comment_author": "epage",
+        "comment_body": "\"root\" has a specific meaning in Cargo and this isn't it.  This is `is_member`.  \"Root\" means that it was selected by the user.",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "2913138744",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 16603,
+        "pr_file": "src/cargo/core/compiler/unit_dependencies.rs",
+        "discussion_id": "2912881305",
+        "commented_code": "@@ -638,6 +637,16 @@ fn compute_deps_doc(\n     // built. If we're documenting *all* libraries, then we also depend on\n     // the documentation of the library being built.\n     let mut ret = Vec::new();\n+    let is_root = state.ws.is_member(&unit.pkg);",
+        "comment_created_at": "2026-03-10T16:54:43+00:00",
+        "comment_author": "ojuschugh1",
+        "comment_body": "Fixed, thanks",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "2913233735",
+    "pr_number": 16603,
+    "pr_file": "src/cargo/core/compiler/unit_dependencies.rs",
+    "created_at": "2026-03-10T17:11:37+00:00",
+    "commented_code": "IS_NO_ARTIFACT_DEP,\n         )?;\n         ret.push(lib_unit_dep);\n-        if dep_lib.documented() && state.intent.wants_deps_docs() {\n+\n+        // Decide whether to document this dependency.\n+        // When public-dependency is enabled, only document:\n+        // - Direct dependencies of workspace members\n+        // - Public dependencies (recursively)\n+        // This dramatically speeds up documentation builds by excluding indirect\n+        // private dependencies that cannot be used by readers of the docs.\n+        let should_doc_dep = if is_member || !public_deps_enabled {\n+            true",
+    "repo_full_name": "rust-lang/cargo",
+    "discussion_comments": [
+      {
+        "comment_id": "2913233735",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 16603,
+        "pr_file": "src/cargo/core/compiler/unit_dependencies.rs",
+        "discussion_id": "2913233735",
+        "commented_code": "@@ -657,7 +667,20 @@ fn compute_deps_doc(\n             IS_NO_ARTIFACT_DEP,\n         )?;\n         ret.push(lib_unit_dep);\n-        if dep_lib.documented() && state.intent.wants_deps_docs() {\n+\n+        // Decide whether to document this dependency.\n+        // When public-dependency is enabled, only document:\n+        // - Direct dependencies of workspace members\n+        // - Public dependencies (recursively)\n+        // This dramatically speeds up documentation builds by excluding indirect\n+        // private dependencies that cannot be used by readers of the docs.\n+        let should_doc_dep = if is_member || !public_deps_enabled {\n+            true",
+        "comment_created_at": "2026-03-10T17:11:37+00:00",
+        "comment_author": "epage",
+        "comment_body": "Should this be `is_member` or `is_root`?\n\nIf I have\n- workspace members `selected` and `skipped`\n- `selected` has a private dependency on `skipped`\n- I run `cargo doc -p selected`\n\nShould we document the dependencies of `skipped`?\n\nEither way, we should have a test for this.",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "2913249312",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 16603,
+        "pr_file": "src/cargo/core/compiler/unit_dependencies.rs",
+        "discussion_id": "2913233735",
+        "commented_code": "@@ -657,7 +667,20 @@ fn compute_deps_doc(\n             IS_NO_ARTIFACT_DEP,\n         )?;\n         ret.push(lib_unit_dep);\n-        if dep_lib.documented() && state.intent.wants_deps_docs() {\n+\n+        // Decide whether to document this dependency.\n+        // When public-dependency is enabled, only document:\n+        // - Direct dependencies of workspace members\n+        // - Public dependencies (recursively)\n+        // This dramatically speeds up documentation builds by excluding indirect\n+        // private dependencies that cannot be used by readers of the docs.\n+        let should_doc_dep = if is_member || !public_deps_enabled {\n+            true",
+        "comment_created_at": "2026-03-10T17:14:33+00:00",
+        "comment_author": "epage",
+        "comment_body": "I think there is a hole in that example.  We document dependencies by default, so the private status of `skipped` is irrelevant. Some layers might be needed to make the use case correct.",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "2913737669",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 16603,
+        "pr_file": "src/cargo/core/compiler/unit_dependencies.rs",
+        "discussion_id": "2913233735",
+        "commented_code": "@@ -657,7 +667,20 @@ fn compute_deps_doc(\n             IS_NO_ARTIFACT_DEP,\n         )?;\n         ret.push(lib_unit_dep);\n-        if dep_lib.documented() && state.intent.wants_deps_docs() {\n+\n+        // Decide whether to document this dependency.\n+        // When public-dependency is enabled, only document:\n+        // - Direct dependencies of workspace members\n+        // - Public dependencies (recursively)\n+        // This dramatically speeds up documentation builds by excluding indirect\n+        // private dependencies that cannot be used by readers of the docs.\n+        let should_doc_dep = if is_member || !public_deps_enabled {\n+            true",
+        "comment_created_at": "2026-03-10T18:43:15+00:00",
+        "comment_author": "ojuschugh1",
+        "comment_body": "Added a test doc_workspace_member_private_dep for this. Using is_member - workspace members get their deps documented regardless of how another member depends on them. ",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "2913938489",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 16603,
+        "pr_file": "src/cargo/core/compiler/unit_dependencies.rs",
+        "discussion_id": "2913233735",
+        "commented_code": "@@ -657,7 +667,20 @@ fn compute_deps_doc(\n             IS_NO_ARTIFACT_DEP,\n         )?;\n         ret.push(lib_unit_dep);\n-        if dep_lib.documented() && state.intent.wants_deps_docs() {\n+\n+        // Decide whether to document this dependency.\n+        // When public-dependency is enabled, only document:\n+        // - Direct dependencies of workspace members\n+        // - Public dependencies (recursively)\n+        // This dramatically speeds up documentation builds by excluding indirect\n+        // private dependencies that cannot be used by readers of the docs.\n+        let should_doc_dep = if is_member || !public_deps_enabled {\n+            true",
+        "comment_created_at": "2026-03-10T19:24:41+00:00",
+        "comment_author": "epage",
+        "comment_body": "But is that the behavior we want?",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "2935704753",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 16603,
+        "pr_file": "src/cargo/core/compiler/unit_dependencies.rs",
+        "discussion_id": "2913233735",
+        "commented_code": "@@ -657,7 +667,20 @@ fn compute_deps_doc(\n             IS_NO_ARTIFACT_DEP,\n         )?;\n         ret.push(lib_unit_dep);\n-        if dep_lib.documented() && state.intent.wants_deps_docs() {\n+\n+        // Decide whether to document this dependency.\n+        // When public-dependency is enabled, only document:\n+        // - Direct dependencies of workspace members\n+        // - Public dependencies (recursively)\n+        // This dramatically speeds up documentation builds by excluding indirect\n+        // private dependencies that cannot be used by readers of the docs.\n+        let should_doc_dep = if is_member || !public_deps_enabled {\n+            true",
+        "comment_created_at": "2026-03-14T19:12:00+00:00",
+        "comment_author": "ojuschugh1",
+        "comment_body": "I have renamed is_root to is_user_selected (backed by root_pkg_ids in State), which more precisely captures the intent: these are packages explicitly selected by the user (e.g. via -p), not just workspace members. The filter now only applies to deps of non-user-selected packages.",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "2946963866",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 16603,
+        "pr_file": "src/cargo/core/compiler/unit_dependencies.rs",
+        "discussion_id": "2913233735",
+        "commented_code": "@@ -657,7 +667,20 @@ fn compute_deps_doc(\n             IS_NO_ARTIFACT_DEP,\n         )?;\n         ret.push(lib_unit_dep);\n-        if dep_lib.documented() && state.intent.wants_deps_docs() {\n+\n+        // Decide whether to document this dependency.\n+        // When public-dependency is enabled, only document:\n+        // - Direct dependencies of workspace members\n+        // - Public dependencies (recursively)\n+        // This dramatically speeds up documentation builds by excluding indirect\n+        // private dependencies that cannot be used by readers of the docs.\n+        let should_doc_dep = if is_member || !public_deps_enabled {\n+            true",
+        "comment_created_at": "2026-03-17T13:55:52+00:00",
+        "comment_author": "epage",
+        "comment_body": "`root` is the term we use through the compilation process.",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "2946974011",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 16603,
+        "pr_file": "src/cargo/core/compiler/unit_dependencies.rs",
+        "discussion_id": "2913233735",
+        "commented_code": "@@ -657,7 +667,20 @@ fn compute_deps_doc(\n             IS_NO_ARTIFACT_DEP,\n         )?;\n         ret.push(lib_unit_dep);\n-        if dep_lib.documented() && state.intent.wants_deps_docs() {\n+\n+        // Decide whether to document this dependency.\n+        // When public-dependency is enabled, only document:\n+        // - Direct dependencies of workspace members\n+        // - Public dependencies (recursively)\n+        // This dramatically speeds up documentation builds by excluding indirect\n+        // private dependencies that cannot be used by readers of the docs.\n+        let should_doc_dep = if is_member || !public_deps_enabled {\n+            true",
+        "comment_created_at": "2026-03-17T13:57:10+00:00",
+        "comment_author": "epage",
+        "comment_body": "> backed by root_pkg_ids in State\r\n\r\n`bcx` has `roots` which is the `Unit`s that are a root",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "2971770874",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 16603,
+        "pr_file": "src/cargo/core/compiler/unit_dependencies.rs",
+        "discussion_id": "2913233735",
+        "commented_code": "@@ -657,7 +667,20 @@ fn compute_deps_doc(\n             IS_NO_ARTIFACT_DEP,\n         )?;\n         ret.push(lib_unit_dep);\n-        if dep_lib.documented() && state.intent.wants_deps_docs() {\n+\n+        // Decide whether to document this dependency.\n+        // When public-dependency is enabled, only document:\n+        // - Direct dependencies of workspace members\n+        // - Public dependencies (recursively)\n+        // This dramatically speeds up documentation builds by excluding indirect\n+        // private dependencies that cannot be used by readers of the docs.\n+        let should_doc_dep = if is_member || !public_deps_enabled {\n+            true",
+        "comment_created_at": "2026-03-22T17:00:31+00:00",
+        "comment_author": "ojuschugh1",
+        "comment_body": "fixed. ",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "2976736038",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 16603,
+        "pr_file": "src/cargo/core/compiler/unit_dependencies.rs",
+        "discussion_id": "2913233735",
+        "commented_code": "@@ -657,7 +667,20 @@ fn compute_deps_doc(\n             IS_NO_ARTIFACT_DEP,\n         )?;\n         ret.push(lib_unit_dep);\n-        if dep_lib.documented() && state.intent.wants_deps_docs() {\n+\n+        // Decide whether to document this dependency.\n+        // When public-dependency is enabled, only document:\n+        // - Direct dependencies of workspace members\n+        // - Public dependencies (recursively)\n+        // This dramatically speeds up documentation builds by excluding indirect\n+        // private dependencies that cannot be used by readers of the docs.\n+        let should_doc_dep = if is_member || !public_deps_enabled {\n+            true",
+        "comment_created_at": "2026-03-23T18:12:49+00:00",
+        "comment_author": "epage",
+        "comment_body": "Why are we making package id comparisons, rather than checking if the unit is within the roots?",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "4114281566",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 16603,
+        "pr_file": "src/cargo/core/compiler/unit_dependencies.rs",
+        "discussion_id": "2913233735",
+        "commented_code": "@@ -657,7 +667,20 @@ fn compute_deps_doc(\n             IS_NO_ARTIFACT_DEP,\n         )?;\n         ret.push(lib_unit_dep);\n-        if dep_lib.documented() && state.intent.wants_deps_docs() {\n+\n+        // Decide whether to document this dependency.\n+        // When public-dependency is enabled, only document:\n+        // - Direct dependencies of workspace members\n+        // - Public dependencies (recursively)\n+        // This dramatically speeds up documentation builds by excluding indirect\n+        // private dependencies that cannot be used by readers of the docs.\n+        let should_doc_dep = if is_member || !public_deps_enabled {\n+            true",
+        "comment_created_at": "2026-09-27T06:01:40+00:00",
+        "comment_author": "ojuschugh1",
+        "comment_body": "No good reason. `State` now keeps the root units and `compute_deps_doc` checks `state.roots.contains(unit)`.\r\n",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "2913944988",
+    "pr_number": 16603,
+    "pr_file": "tests/testsuite/doc.rs",
+    "created_at": "2026-03-10T19:25:57+00:00",
+    "commented_code": "// ...and the fingerprint content are different (path to dep.json different)\n     assert_ne!(first_fingerprint, second_fingerprint);\n }\n+\n+#[cargo_test(nightly, reason = \"public-dependency feature is unstable\")]\n+fn doc_with_public_dependency_transitive() {\n+    // foo is the selected package\n+    // bar is a direct dep of foo\n+    // baz is a public dep of bar\n+    // qux is a public dep of baz\n+",
+    "repo_full_name": "rust-lang/cargo",
+    "discussion_comments": [
+      {
+        "comment_id": "2913944988",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 16603,
+        "pr_file": "tests/testsuite/doc.rs",
+        "discussion_id": "2913944988",
+        "commented_code": "@@ -4029,3 +4029,253 @@ fn mergeable_info_dep_collision() {\n     // ...and the fingerprint content are different (path to dep.json different)\n     assert_ne!(first_fingerprint, second_fingerprint);\n }\n+\n+#[cargo_test(nightly, reason = \"public-dependency feature is unstable\")]\n+fn doc_with_public_dependency_transitive() {\n+    // foo is the selected package\n+    // bar is a direct dep of foo\n+    // baz is a public dep of bar\n+    // qux is a public dep of baz\n+",
+        "comment_created_at": "2026-03-10T19:25:57+00:00",
+        "comment_author": "epage",
+        "comment_body": "better than comments like this is to name the packages for their role in the test, e.g.\n- `foo` -> `selected`\n- `bar` -> `foo-dep`\n- `baz` -> `public-bar-dep`\n- `qux` -> `public-baz-dep`",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "2935702955",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 16603,
+        "pr_file": "tests/testsuite/doc.rs",
+        "discussion_id": "2913944988",
+        "commented_code": "@@ -4029,3 +4029,253 @@ fn mergeable_info_dep_collision() {\n     // ...and the fingerprint content are different (path to dep.json different)\n     assert_ne!(first_fingerprint, second_fingerprint);\n }\n+\n+#[cargo_test(nightly, reason = \"public-dependency feature is unstable\")]\n+fn doc_with_public_dependency_transitive() {\n+    // foo is the selected package\n+    // bar is a direct dep of foo\n+    // baz is a public dep of bar\n+    // qux is a public dep of baz\n+",
+        "comment_created_at": "2026-03-14T19:11:07+00:00",
+        "comment_author": "ojuschugh1",
+        "comment_body": "fixed, thanks",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "3738879049",
+    "pr_number": 17067,
+    "pr_file": "src/resolver/resolve.rs",
+    "created_at": "2026-08-07T21:28:29+00:00",
+    "commented_code": "to,\n             );\n         }\n-        Ok((extern_crate_name.into(), dep_name))\n+        Ok((extern_crate_name, dep_name))\n+    }\n+\n+    fn dep_extern_crate_name_and_dep_name(",
+    "repo_full_name": "rust-lang/cargo",
+    "discussion_comments": [
+      {
+        "comment_id": "3738879049",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 17067,
+        "pr_file": "src/resolver/resolve.rs",
+        "discussion_id": "3738879049",
+        "commented_code": "@@ -434,7 +432,16 @@ unable to verify that `{0}` is the same as when the lockfile was generated\n                 to,\n             );\n         }\n-        Ok((extern_crate_name.into(), dep_name))\n+        Ok((extern_crate_name, dep_name))\n+    }\n+\n+    fn dep_extern_crate_name_and_dep_name(",
+        "comment_created_at": "2026-08-07T21:28:29+00:00",
+        "comment_author": "epage",
+        "comment_body": "`extern_crate_name_and_dep_name` differs from `dep_extern_crate_name_and_dep_name` in that it does a unique name check and handles the fallback when a dep comes from within a package, right?\n\nCan you have an artifact dependency on yourself? What happens when you try?\n\nHow do we ensure callers don't use this when they should use something else when this is made `pub(crate)`?  For example, we could keep this private and add an `artifact_dependency_name` to parallel `lib_dependency_name` that just calls this.\n\n*[View changes since the review](https://triagebot.infra.rust-lang.org/gh-changes-since/rust-lang/cargo/17067/5727d3b9bd873a4e05fc3ee944da1b7d503947a3..7c803586e106989745de1f2a47882a2a11a04f99)*",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "3740963741",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 17067,
+        "pr_file": "src/resolver/resolve.rs",
+        "discussion_id": "3738879049",
+        "commented_code": "@@ -434,7 +432,16 @@ unable to verify that `{0}` is the same as when the lockfile was generated\n                 to,\n             );\n         }\n-        Ok((extern_crate_name.into(), dep_name))\n+        Ok((extern_crate_name, dep_name))\n+    }\n+\n+    fn dep_extern_crate_name_and_dep_name(",
+        "comment_created_at": "2026-08-08T15:29:29+00:00",
+        "comment_author": "npmccallum",
+        "comment_body": "Yes, that distinction is now explicit.\n\n`dep_extern_crate_name_and_dep_name` remains private. The two exposed operations describe their policies:\n\n- `artifact_dependency_name` returns the name from one artifact declaration without comparing it with other declarations.\n- `lib_dependency_name` selects library-producing declarations, applies the existing fallback, and checks that their names agree.\n\nA package dependency on itself is rejected by the resolver as a cyclic package dependency before unit dependencies are constructed, including when the declaration requests an artifact. The `from == to` fallback therefore remains part of the library-name calculation, not the artifact path.",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "3752294559",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 17067,
+        "pr_file": "src/resolver/resolve.rs",
+        "discussion_id": "3738879049",
+        "commented_code": "@@ -434,7 +432,16 @@ unable to verify that `{0}` is the same as when the lockfile was generated\n                 to,\n             );\n         }\n-        Ok((extern_crate_name.into(), dep_name))\n+        Ok((extern_crate_name, dep_name))\n+    }\n+\n+    fn dep_extern_crate_name_and_dep_name(",
+        "comment_created_at": "2026-08-10T18:31:32+00:00",
+        "comment_author": "epage",
+        "comment_body": "Thanks for doing a lot of these clean ups; they help a lot in understanding it!",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "1775893959",
+    "pr_number": 14581,
+    "pr_file": "crates/cargo-platform/src/cfg.rs",
+    "created_at": "2024-09-25T19:31:57+00:00",
+    "commented_code": "CfgExpr::Value(ref e) => cfg.contains(e),\n         }\n     }\n+\n+    pub fn fold<E>(&self, f: &impl Fn(&Cfg) -> Result<(), E>) -> Result<(), E> {",
+    "repo_full_name": "rust-lang/cargo",
+    "discussion_comments": [
+      {
+        "comment_id": "1775893959",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 14581,
+        "pr_file": "crates/cargo-platform/src/cfg.rs",
+        "discussion_id": "1775893959",
+        "commented_code": "@@ -89,6 +89,19 @@ impl CfgExpr {\n             CfgExpr::Value(ref e) => cfg.contains(e),\n         }\n     }\n+\n+    pub fn fold<E>(&self, f: &impl Fn(&Cfg) -> Result<(), E>) -> Result<(), E> {",
+        "comment_created_at": "2024-09-25T19:31:57+00:00",
+        "comment_author": "epage",
+        "comment_body": "This doesn't align with how `fold` is used in [`Iterator::fold`](https://doc.rust-lang.org/std/iter/trait.Iterator.html#method.fold) and found that confusing when trying to understand this.\r\n\r\nIt might also be good to have a comment explaining the intended semantics.",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "1778788919",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 14581,
+        "pr_file": "crates/cargo-platform/src/cfg.rs",
+        "discussion_id": "1775893959",
+        "commented_code": "@@ -89,6 +89,19 @@ impl CfgExpr {\n             CfgExpr::Value(ref e) => cfg.contains(e),\n         }\n     }\n+\n+    pub fn fold<E>(&self, f: &impl Fn(&Cfg) -> Result<(), E>) -> Result<(), E> {",
+        "comment_created_at": "2024-09-27T15:16:09+00:00",
+        "comment_author": "Urgau",
+        "comment_body": "Sorry for that, it started out as `fold` with the semantic of `Iterator::fold` but changed at some point, and I forgot to change the change name.\r\n\r\nFixed in [`bed213e` (#14581)](https://github.com/rust-lang/cargo/pull/14581/commits/bed213e3e19cc294b3eefed8c67a2ac9f1942569)",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "1779082245",
+    "pr_number": 14581,
+    "pr_file": "crates/cargo-platform/src/check_cfg.rs",
+    "created_at": "2024-09-27T19:46:59+00:00",
+    "commented_code": "+//! check-cfg\n+\n+use std::collections::{HashMap, HashSet};\n+\n+/// Check Config (aka `--print=check-cfg` representation)\n+#[derive(Debug, Default, Clone)]\n+pub struct CheckCfg {",
+    "repo_full_name": "rust-lang/cargo",
+    "discussion_comments": [
+      {
+        "comment_id": "1779082245",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 14581,
+        "pr_file": "crates/cargo-platform/src/check_cfg.rs",
+        "discussion_id": "1779082245",
+        "commented_code": "@@ -0,0 +1,71 @@\n+//! check-cfg\n+\n+use std::collections::{HashMap, HashSet};\n+\n+/// Check Config (aka `--print=check-cfg` representation)\n+#[derive(Debug, Default, Clone)]\n+pub struct CheckCfg {",
+        "comment_created_at": "2024-09-27T19:46:59+00:00",
+        "comment_author": "epage",
+        "comment_body": "So this isn't actually a `check-cfg` parser but a `print-check-cfg` parser, right?  Seems like the name should convey that.",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "1779121522",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 14581,
+        "pr_file": "crates/cargo-platform/src/check_cfg.rs",
+        "discussion_id": "1779082245",
+        "commented_code": "@@ -0,0 +1,71 @@\n+//! check-cfg\n+\n+use std::collections::{HashMap, HashSet};\n+\n+/// Check Config (aka `--print=check-cfg` representation)\n+#[derive(Debug, Default, Clone)]\n+pub struct CheckCfg {",
+        "comment_created_at": "2024-09-27T20:28:26+00:00",
+        "comment_author": "Urgau",
+        "comment_body": "The `CheckCfg` struct is representing the internal of check-cfg, it doesn't really have anything to do with how it's parsed. (The compiler is using the same representation [internaly](https://doc.rust-lang.org/stable/nightly-rustc/rustc_session/config/struct.CheckCfg.html))\r\n\r\nIt *could* be used to parse the `--check-cfg` inputs without an issue.\r\n\r\nInstead of renaming the struct what about renaming the parsing method instead?\r\n`CheckCfg::process_line` -> `CheckCfg::parse_print_check_cfg_line`?",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "1779154216",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 14581,
+        "pr_file": "crates/cargo-platform/src/check_cfg.rs",
+        "discussion_id": "1779082245",
+        "commented_code": "@@ -0,0 +1,71 @@\n+//! check-cfg\n+\n+use std::collections::{HashMap, HashSet};\n+\n+/// Check Config (aka `--print=check-cfg` representation)\n+#[derive(Debug, Default, Clone)]\n+pub struct CheckCfg {",
+        "comment_created_at": "2024-09-27T20:56:20+00:00",
+        "comment_author": "epage",
+        "comment_body": "> Instead of renaming the struct what about renaming the parsing method instead?\r\n\r\nThat might work",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "1780090846",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 14581,
+        "pr_file": "crates/cargo-platform/src/check_cfg.rs",
+        "discussion_id": "1779082245",
+        "commented_code": "@@ -0,0 +1,71 @@\n+//! check-cfg\n+\n+use std::collections::{HashMap, HashSet};\n+\n+/// Check Config (aka `--print=check-cfg` representation)\n+#[derive(Debug, Default, Clone)]\n+pub struct CheckCfg {",
+        "comment_created_at": "2024-09-29T17:13:16+00:00",
+        "comment_author": "Urgau",
+        "comment_body": "Renamed to `CheckCfg::parse_print_check_cfg_line`.",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "1779089724",
+    "pr_number": 14581,
+    "pr_file": "crates/cargo-platform/tests/test_check_cfg.rs",
+    "created_at": "2024-09-27T19:56:14+00:00",
+    "commented_code": "+use cargo_platform::{CheckCfg, ExpectedValues};\n+use std::collections::HashSet;\n+\n+#[test]\n+fn check_cfg_none() {\n+    let mut check_cfg = CheckCfg::default();\n+\n+    check_cfg.process_line(\"cfg_a\");\n+    assert_eq!(\n+        *check_cfg.expecteds.get(\"cfg_a\").unwrap(),\n+        ExpectedValues::Some(HashSet::from([None]))\n+    );\n+}\n+\n+#[test]\n+fn check_cfg_empty() {\n+    let mut check_cfg = CheckCfg::default();\n+\n+    check_cfg.process_line(\"cfg_b=\");\n+    assert_eq!(\n+        *check_cfg.expecteds.get(\"cfg_b\").unwrap(),\n+        ExpectedValues::Some(HashSet::from([]))\n+    );\n+}\n+\n+#[test]\n+fn check_cfg_any() {\n+    let mut check_cfg = CheckCfg::default();\n+\n+    check_cfg.process_line(\"cfg_c=any()\");\n+    assert_eq!(\n+        *check_cfg.expecteds.get(\"cfg_c\").unwrap(),\n+        ExpectedValues::Any\n+    );\n+\n+    check_cfg.process_line(\"cfg_c\");\n+    assert_eq!(\n+        *check_cfg.expecteds.get(\"cfg_c\").unwrap(),\n+        ExpectedValues::Any\n+    );\n+}\n+\n+#[test]\n+fn check_cfg_value() {\n+    let mut check_cfg = CheckCfg::default();\n+\n+    check_cfg.process_line(\"cfg_d=\\\"test\\\"\");\n+    assert_eq!(\n+        *check_cfg.expecteds.get(\"cfg_d\").unwrap(),\n+        ExpectedValues::Some(HashSet::from([Some(\"test\".to_string())]))\n+    );\n+\n+    check_cfg.process_line(\"cfg_d=\\\"tmp\\\"\");\n+    assert_eq!(\n+        *check_cfg.expecteds.get(\"cfg_d\").unwrap(),\n+        ExpectedValues::Some(HashSet::from([\n+            Some(\"test\".to_string()),\n+            Some(\"tmp\".to_string())\n+        ]))\n+    );\n+}\n+\n+#[test]\n+fn check_cfg_weird() {\n+    let mut check_cfg = CheckCfg::default();\n+\n+    check_cfg.process_line(\"cfg_e=\\\"double_quote\\\"\\\"\");\n+    assert_eq!(\n+        *check_cfg.expecteds.get(\"cfg_e\").unwrap(),\n+        ExpectedValues::Some(HashSet::from([Some(\"double_quote\\\"\".to_string())]))\n+    );\n+\n+    check_cfg.process_line(\"cfg_e=any()\"); // this shouldn't be possible but better handle this\n+                                           // correctly anyway\n+    assert_eq!(\n+        *check_cfg.expecteds.get(\"cfg_e\").unwrap(),\n+        ExpectedValues::Any\n+    );\n+}",
+    "repo_full_name": "rust-lang/cargo",
+    "discussion_comments": [
+      {
+        "comment_id": "1779089724",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 14581,
+        "pr_file": "crates/cargo-platform/tests/test_check_cfg.rs",
+        "discussion_id": "1779089724",
+        "commented_code": "@@ -0,0 +1,79 @@\n+use cargo_platform::{CheckCfg, ExpectedValues};\n+use std::collections::HashSet;\n+\n+#[test]\n+fn check_cfg_none() {\n+    let mut check_cfg = CheckCfg::default();\n+\n+    check_cfg.process_line(\"cfg_a\");\n+    assert_eq!(\n+        *check_cfg.expecteds.get(\"cfg_a\").unwrap(),\n+        ExpectedValues::Some(HashSet::from([None]))\n+    );\n+}\n+\n+#[test]\n+fn check_cfg_empty() {\n+    let mut check_cfg = CheckCfg::default();\n+\n+    check_cfg.process_line(\"cfg_b=\");\n+    assert_eq!(\n+        *check_cfg.expecteds.get(\"cfg_b\").unwrap(),\n+        ExpectedValues::Some(HashSet::from([]))\n+    );\n+}\n+\n+#[test]\n+fn check_cfg_any() {\n+    let mut check_cfg = CheckCfg::default();\n+\n+    check_cfg.process_line(\"cfg_c=any()\");\n+    assert_eq!(\n+        *check_cfg.expecteds.get(\"cfg_c\").unwrap(),\n+        ExpectedValues::Any\n+    );\n+\n+    check_cfg.process_line(\"cfg_c\");\n+    assert_eq!(\n+        *check_cfg.expecteds.get(\"cfg_c\").unwrap(),\n+        ExpectedValues::Any\n+    );\n+}\n+\n+#[test]\n+fn check_cfg_value() {\n+    let mut check_cfg = CheckCfg::default();\n+\n+    check_cfg.process_line(\"cfg_d=\\\"test\\\"\");\n+    assert_eq!(\n+        *check_cfg.expecteds.get(\"cfg_d\").unwrap(),\n+        ExpectedValues::Some(HashSet::from([Some(\"test\".to_string())]))\n+    );\n+\n+    check_cfg.process_line(\"cfg_d=\\\"tmp\\\"\");\n+    assert_eq!(\n+        *check_cfg.expecteds.get(\"cfg_d\").unwrap(),\n+        ExpectedValues::Some(HashSet::from([\n+            Some(\"test\".to_string()),\n+            Some(\"tmp\".to_string())\n+        ]))\n+    );\n+}\n+\n+#[test]\n+fn check_cfg_weird() {\n+    let mut check_cfg = CheckCfg::default();\n+\n+    check_cfg.process_line(\"cfg_e=\\\"double_quote\\\"\\\"\");\n+    assert_eq!(\n+        *check_cfg.expecteds.get(\"cfg_e\").unwrap(),\n+        ExpectedValues::Some(HashSet::from([Some(\"double_quote\\\"\".to_string())]))\n+    );\n+\n+    check_cfg.process_line(\"cfg_e=any()\"); // this shouldn't be possible but better handle this\n+                                           // correctly anyway\n+    assert_eq!(\n+        *check_cfg.expecteds.get(\"cfg_e\").unwrap(),\n+        ExpectedValues::Any\n+    );\n+}",
+        "comment_created_at": "2024-09-27T19:56:14+00:00",
+        "comment_author": "epage",
+        "comment_body": "Ideally, the weird cases would be named in the test name, calling out what behavior you are trying to show.\r\n\r\nIn this case, two unrelated behaviors are being tested, building on each other, which is harder to follow and brittle",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "1779115607",
+    "pr_number": 14581,
+    "pr_file": "src/cargo/util/lints.rs",
+    "created_at": "2024-09-27T20:23:33+00:00",
+    "commented_code": "Ok(())\n }\n \n+pub fn unexpected_target_cfgs(\n+    ws: &Workspace<'_>,\n+    pkg: &Package,\n+    path: &Path,\n+    error_count: &mut usize,\n+    gctx: &GlobalContext,\n+) -> CargoResult<()> {\n+    fn warn_on_unexpected_cfgs(\n+        gctx: &GlobalContext,\n+        check_cfg: &CheckCfg,\n+        cfg_expr: &CfgExpr,\n+        lint_level: LintLevel,\n+        error_count: &mut usize,\n+        path: Option<&Path>,\n+        suffix: &str,\n+    ) -> CargoResult<()> {\n+        let prefix = if let Some(path) = path {\n+            format!(\"{path}: \", path = path.display())\n+        } else {\n+            \"\".to_string()\n+        };\n+\n+        let mut emit_lint = |msg| match lint_level {\n+            LintLevel::Warn => gctx.shell().warn(msg),\n+            LintLevel::Deny | LintLevel::Forbid => {\n+                *error_count += 1;\n+                gctx.shell().error(msg)\n+            }\n+            LintLevel::Allow => Ok(()),\n+        };\n+\n+        cfg_expr.try_for_each(|cfg| -> CargoResult<()> {",
+    "repo_full_name": "rust-lang/cargo",
+    "discussion_comments": [
+      {
+        "comment_id": "1779115607",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 14581,
+        "pr_file": "src/cargo/util/lints.rs",
+        "discussion_id": "1779115607",
+        "commented_code": "@@ -880,6 +882,111 @@ pub fn unused_dependencies(\n     Ok(())\n }\n \n+pub fn unexpected_target_cfgs(\n+    ws: &Workspace<'_>,\n+    pkg: &Package,\n+    path: &Path,\n+    error_count: &mut usize,\n+    gctx: &GlobalContext,\n+) -> CargoResult<()> {\n+    fn warn_on_unexpected_cfgs(\n+        gctx: &GlobalContext,\n+        check_cfg: &CheckCfg,\n+        cfg_expr: &CfgExpr,\n+        lint_level: LintLevel,\n+        error_count: &mut usize,\n+        path: Option<&Path>,\n+        suffix: &str,\n+    ) -> CargoResult<()> {\n+        let prefix = if let Some(path) = path {\n+            format!(\"{path}: \", path = path.display())\n+        } else {\n+            \"\".to_string()\n+        };\n+\n+        let mut emit_lint = |msg| match lint_level {\n+            LintLevel::Warn => gctx.shell().warn(msg),\n+            LintLevel::Deny | LintLevel::Forbid => {\n+                *error_count += 1;\n+                gctx.shell().error(msg)\n+            }\n+            LintLevel::Allow => Ok(()),\n+        };\n+\n+        cfg_expr.try_for_each(|cfg| -> CargoResult<()> {",
+        "comment_created_at": "2024-09-27T20:23:33+00:00",
+        "comment_author": "epage",
+        "comment_body": "Why a `for_each` rather than just a `iter` and using a `for` loop?",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "1779124842",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 14581,
+        "pr_file": "src/cargo/util/lints.rs",
+        "discussion_id": "1779115607",
+        "commented_code": "@@ -880,6 +882,111 @@ pub fn unused_dependencies(\n     Ok(())\n }\n \n+pub fn unexpected_target_cfgs(\n+    ws: &Workspace<'_>,\n+    pkg: &Package,\n+    path: &Path,\n+    error_count: &mut usize,\n+    gctx: &GlobalContext,\n+) -> CargoResult<()> {\n+    fn warn_on_unexpected_cfgs(\n+        gctx: &GlobalContext,\n+        check_cfg: &CheckCfg,\n+        cfg_expr: &CfgExpr,\n+        lint_level: LintLevel,\n+        error_count: &mut usize,\n+        path: Option<&Path>,\n+        suffix: &str,\n+    ) -> CargoResult<()> {\n+        let prefix = if let Some(path) = path {\n+            format!(\"{path}: \", path = path.display())\n+        } else {\n+            \"\".to_string()\n+        };\n+\n+        let mut emit_lint = |msg| match lint_level {\n+            LintLevel::Warn => gctx.shell().warn(msg),\n+            LintLevel::Deny | LintLevel::Forbid => {\n+                *error_count += 1;\n+                gctx.shell().error(msg)\n+            }\n+            LintLevel::Allow => Ok(()),\n+        };\n+\n+        cfg_expr.try_for_each(|cfg| -> CargoResult<()> {",
+        "comment_created_at": "2024-09-27T20:32:41+00:00",
+        "comment_author": "Urgau",
+        "comment_body": "I think that would require having generators (nightly-only) or a very heavy manual state machine in a `CfgExpr`-iterator.\r\n\r\nWhich I don't is something we want for maintainability.",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "1779158203",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 14581,
+        "pr_file": "src/cargo/util/lints.rs",
+        "discussion_id": "1779115607",
+        "commented_code": "@@ -880,6 +882,111 @@ pub fn unused_dependencies(\n     Ok(())\n }\n \n+pub fn unexpected_target_cfgs(\n+    ws: &Workspace<'_>,\n+    pkg: &Package,\n+    path: &Path,\n+    error_count: &mut usize,\n+    gctx: &GlobalContext,\n+) -> CargoResult<()> {\n+    fn warn_on_unexpected_cfgs(\n+        gctx: &GlobalContext,\n+        check_cfg: &CheckCfg,\n+        cfg_expr: &CfgExpr,\n+        lint_level: LintLevel,\n+        error_count: &mut usize,\n+        path: Option<&Path>,\n+        suffix: &str,\n+    ) -> CargoResult<()> {\n+        let prefix = if let Some(path) = path {\n+            format!(\"{path}: \", path = path.display())\n+        } else {\n+            \"\".to_string()\n+        };\n+\n+        let mut emit_lint = |msg| match lint_level {\n+            LintLevel::Warn => gctx.shell().warn(msg),\n+            LintLevel::Deny | LintLevel::Forbid => {\n+                *error_count += 1;\n+                gctx.shell().error(msg)\n+            }\n+            LintLevel::Allow => Ok(()),\n+        };\n+\n+        cfg_expr.try_for_each(|cfg| -> CargoResult<()> {",
+        "comment_created_at": "2024-09-27T21:01:54+00:00",
+        "comment_author": "epage",
+        "comment_body": "I assume the answer then is \"its walking a recursive data structure and its easier to write it that way\".  btw I think then the name `walk` would better clarify intent.",
+        "pr_file_module": null
+      }
+    ]
+  }
+]

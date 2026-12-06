@@ -1,0 +1,336 @@
+[
+  {
+    "discussion_id": "4773809863",
+    "pr_number": 17808,
+    "pr_file": "src/compiler/output_depinfo.rs",
+    "created_at": "2026-12-02T18:16:09+00:00",
+    "commented_code": null,
+    "repo_full_name": "rust-lang/cargo",
+    "discussion_comments": [
+      {
+        "comment_id": "4773809863",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 17808,
+        "pr_file": "src/compiler/output_depinfo.rs",
+        "discussion_id": "4773809863",
+        "commented_code": null,
+        "comment_created_at": "2026-12-02T18:16:09+00:00",
+        "comment_author": "weihanglo",
+        "comment_body": "Found a flaw in the bytes comparsion approach. With `crate-type = [\"staticlib\", \"cdylib\"]`, both libs map to libfoo.d. Since the comparison now includes the target name, each output overwrites the other on every no-op build. \n\nThe below test passes on master but failed in this PR:\n\n```rust\n#[cfg(unix)]\n#[cargo_test]\nfn no_rewrite_if_outputs_share_dep_info() {\n    let p = project()\n        .file(\n            \"Cargo.toml\",\n            r#\"\n                [package]\n                name = \"foo\"\n                version = \"0.1.0\"\n                edition = \"2021\"\n\n                [lib]\n                crate-type = [\"staticlib\", \"cdylib\"]\n            \"#,\n        )\n        .file(\"src/lib.rs\", \"\")\n        .build();\n\n    p.cargo(\"build\").run();\n    let dep_info = p.target_debug_dir().join(\"libfoo.d\");\n    dep_info.move_into_the_past();\n    let before = dep_info.metadata().unwrap().modified().unwrap();\n\n    p.cargo(\"build\").run();\n    assert_eq!(dep_info.metadata().unwrap().modified().unwrap(), before);\n}\n```\n\nUnsure how we want to fix this. Cargo doesn't really look like the rules part, so either we pick one stable target name for the depinfo, or we figure out another solution to fix the ordering issue.",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "4775970489",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 17808,
+        "pr_file": "src/compiler/output_depinfo.rs",
+        "discussion_id": "4773809863",
+        "commented_code": null,
+        "comment_created_at": "2026-12-02T20:59:35+00:00",
+        "comment_author": "phr4nky",
+        "comment_body": "Thanks, you're right. Comparing bytes includes the target name, so two outputs that share one .d file now overwrite each other on every build. Master's check compared only the dependency paths, so it never had that problem.\n\nI'd rather not pick a single target name for the shared .d in this PR. That changes what the file contains and should probably be its own issue...\n\nInstead I'll go back to the parse-and-compare check and fix the two bugs in it. I'll compare against the paths before spaces are escape and compare them as a set rather than relying on the HashMap order. That keeps master's behaviour for staticlib + cdylib and needs only read access, which also answers the write-access concern. I'll add your no_rewrite_if_outputs_share_dep_info test to the PR.\n\nLemme know what you think please!",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "4777081464",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 17808,
+        "pr_file": "src/compiler/output_depinfo.rs",
+        "discussion_id": "4773809863",
+        "commented_code": null,
+        "comment_created_at": "2026-12-02T22:35:11+00:00",
+        "comment_author": "weihanglo",
+        "comment_body": "That sounds good to me. We also need to make there is no signifinact perf loss. Thanks!",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "4703976477",
+    "pr_number": 17813,
+    "pr_file": "src/sources/git/cli.rs",
+    "created_at": "2026-11-26T04:43:25+00:00",
+    "commented_code": "Ok(())\n }\n \n+/// Whether `git` CLI should report progress.\n+fn git_cli_progress(gctx: &GlobalContext) -> bool {\n+    let progress_config = gctx.progress_config();\n+    match progress_config.when {\n+        ProgressWhen::Always => true,\n+        ProgressWhen::Never => false,\n+        ProgressWhen::Auto => {\n+            // Recreate the same conditions used with `Progress`\n+            let width = progress_config\n+                .width\n+                .or_else(|| gctx.shell().err_width().progress_max_width());\n+            gctx.shell().progress_supported() && width.is_some()\n+        }\n+    }\n+}\n+\n+/// Whether to check out git dependencies with `git` CLI.\n+pub(crate) fn should_checkout_with_cli(gctx: &GlobalContext) -> bool {\n+    let opt_out = gctx.get_env(\"__CARGO_TEMPORARY_GIT_CLI_CHECKOUT_OPT_OUT\");\n+    !matches!(opt_out, Ok(\"1\")) && git_version().is_some()\n+}\n+\n+/// Like [`checkout_with_libgit2`] but with `git` CLI.\n+///\n+/// [`checkout_with_libgit2`]: super::libgit2::checkout_with_libgit2\n+#[tracing::instrument(skip(database, gctx))]\n+pub(crate) fn checkout_with_cli(\n+    into: &Path,\n+    database: &GitDatabase,\n+    revision: git2::Oid,\n+    gctx: &GlobalContext,\n+) -> CargoResult<git2::Repository> {\n+    debug!(target: \"git-checkout\", backend = \"git-cli\");\n+\n+    // this is currently implemented as\n+    //\n+    // 1. `gint init`\n+    // 2. hardlink git databse objects\n+    // 3. `git checkout --detach`\n+    //\n+    // Reasons:\n+    //\n+    // * git doesn't hardlink from a shallow database but falls back to a regular clone,\n+    //   which fetches nothign as our databse has no `refs/heads/*`.\n+    // * Since the fix of CVE-2024-32004 (git 2.45.1, backported to 2.39.4),\n+    //   it refuses a database owned by another user, e.g. a shared `CARGO_HOME`,\n+    //   and the user's `safe.directory` is ignored along with the rest of user config.\n+\n+    let git_version = git_version();\n+\n+    let git_dir = into.join(\".git\");\n+\n+    let mut init = local_git_cmd(&git_dir);\n+    init.args(&[\"init\", \"--quiet\", \"--template=\"]);\n+\n+    // https://github.com/git/git/blob/b3d7a52fac39193503a0b6728771d1bf6a161464/Documentation/git-init.txt?plain=1#L51-L54\n+    let min_version_object_format = GitVersion {\n+        major: 2,\n+        minor: 27,\n+        patch: 0,\n+    };\n+    if git_version.is_some_and(|v| min_version_object_format <= v) {\n+        let format = database.repo().object_format().str();\n+        init.arg(format!(\"--object-format={format}\"));\n+    }\n+\n+    // in v3 reftable will be the new default, so pin in case there is incompatibility\n+    // https://github.com/git/git/blob/3c2a3fdc388747b9eaf4a4a4f2035c1c9ddb26d0/Documentation/git-init.txt?plain=1#L61-L65\n+    let min_version_ref_format = GitVersion {\n+        major: 2,\n+        minor: 44,\n+        patch: 0,\n+    };\n+    if git_version.is_some_and(|v| min_version_ref_format <= v) {\n+        init.arg(\"--ref-format=files\");\n+    }\n+\n+    init.arg(into);\n+\n+    gctx.shell()\n+        .verbose(|s| s.status(\"Running\", &init.to_string()))?;\n+    init.exec_with_output()?;\n+\n+    // This is thl same as `git clone --local` and libgit2's local clone do.\n+    // https://github.com/git/git/blob/1630431f326e15fcde608827b5ff38422528eb59/Documentation/git-clone.adoc?plain=1#L45-L52\n+    let db_git_dir = database.repo().path();\n+    link_or_copy_dir(&db_git_dir.join(\"objects\"), &git_dir.join(\"objects\"))?;\n+    if database.repo().is_shallow() {\n+        paths::copy(db_git_dir.join(\"shallow\"), git_dir.join(\"shallow\"))?;\n+    }\n+\n+    let repo = git2::Repository::open(into)?;\n+    set_checkout_config(&repo)?;\n+\n+    let mut checkout = local_git_cmd(&git_dir);\n+\n+    checkout.arg(\"-c\").arg(\"advice.detachedHead=false\");\n+\n+    // https://github.com/git/git/blob/1630431f326e15fcde608827b5ff38422528eb59/Documentation/RelNotes/2.32.0.adoc?plain=1#L191-L192\n+    let checkout_workers = std::thread::available_parallelism()\n+        .map(|n| n.get())\n+        .unwrap_or(1)\n+        .min(8);",
+    "repo_full_name": "rust-lang/cargo",
+    "discussion_comments": [
+      {
+        "comment_id": "4703976477",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 17813,
+        "pr_file": "src/sources/git/cli.rs",
+        "discussion_id": "4703976477",
+        "commented_code": "@@ -260,6 +253,206 @@ https://doc.rust-lang.org/cargo/reference/config.html#netgit-fetch-with-cli\",\n     Ok(())\n }\n \n+/// Whether `git` CLI should report progress.\n+fn git_cli_progress(gctx: &GlobalContext) -> bool {\n+    let progress_config = gctx.progress_config();\n+    match progress_config.when {\n+        ProgressWhen::Always => true,\n+        ProgressWhen::Never => false,\n+        ProgressWhen::Auto => {\n+            // Recreate the same conditions used with `Progress`\n+            let width = progress_config\n+                .width\n+                .or_else(|| gctx.shell().err_width().progress_max_width());\n+            gctx.shell().progress_supported() && width.is_some()\n+        }\n+    }\n+}\n+\n+/// Whether to check out git dependencies with `git` CLI.\n+pub(crate) fn should_checkout_with_cli(gctx: &GlobalContext) -> bool {\n+    let opt_out = gctx.get_env(\"__CARGO_TEMPORARY_GIT_CLI_CHECKOUT_OPT_OUT\");\n+    !matches!(opt_out, Ok(\"1\")) && git_version().is_some()\n+}\n+\n+/// Like [`checkout_with_libgit2`] but with `git` CLI.\n+///\n+/// [`checkout_with_libgit2`]: super::libgit2::checkout_with_libgit2\n+#[tracing::instrument(skip(database, gctx))]\n+pub(crate) fn checkout_with_cli(\n+    into: &Path,\n+    database: &GitDatabase,\n+    revision: git2::Oid,\n+    gctx: &GlobalContext,\n+) -> CargoResult<git2::Repository> {\n+    debug!(target: \"git-checkout\", backend = \"git-cli\");\n+\n+    // this is currently implemented as\n+    //\n+    // 1. `gint init`\n+    // 2. hardlink git databse objects\n+    // 3. `git checkout --detach`\n+    //\n+    // Reasons:\n+    //\n+    // * git doesn't hardlink from a shallow database but falls back to a regular clone,\n+    //   which fetches nothign as our databse has no `refs/heads/*`.\n+    // * Since the fix of CVE-2024-32004 (git 2.45.1, backported to 2.39.4),\n+    //   it refuses a database owned by another user, e.g. a shared `CARGO_HOME`,\n+    //   and the user's `safe.directory` is ignored along with the rest of user config.\n+\n+    let git_version = git_version();\n+\n+    let git_dir = into.join(\".git\");\n+\n+    let mut init = local_git_cmd(&git_dir);\n+    init.args(&[\"init\", \"--quiet\", \"--template=\"]);\n+\n+    // https://github.com/git/git/blob/b3d7a52fac39193503a0b6728771d1bf6a161464/Documentation/git-init.txt?plain=1#L51-L54\n+    let min_version_object_format = GitVersion {\n+        major: 2,\n+        minor: 27,\n+        patch: 0,\n+    };\n+    if git_version.is_some_and(|v| min_version_object_format <= v) {\n+        let format = database.repo().object_format().str();\n+        init.arg(format!(\"--object-format={format}\"));\n+    }\n+\n+    // in v3 reftable will be the new default, so pin in case there is incompatibility\n+    // https://github.com/git/git/blob/3c2a3fdc388747b9eaf4a4a4f2035c1c9ddb26d0/Documentation/git-init.txt?plain=1#L61-L65\n+    let min_version_ref_format = GitVersion {\n+        major: 2,\n+        minor: 44,\n+        patch: 0,\n+    };\n+    if git_version.is_some_and(|v| min_version_ref_format <= v) {\n+        init.arg(\"--ref-format=files\");\n+    }\n+\n+    init.arg(into);\n+\n+    gctx.shell()\n+        .verbose(|s| s.status(\"Running\", &init.to_string()))?;\n+    init.exec_with_output()?;\n+\n+    // This is thl same as `git clone --local` and libgit2's local clone do.\n+    // https://github.com/git/git/blob/1630431f326e15fcde608827b5ff38422528eb59/Documentation/git-clone.adoc?plain=1#L45-L52\n+    let db_git_dir = database.repo().path();\n+    link_or_copy_dir(&db_git_dir.join(\"objects\"), &git_dir.join(\"objects\"))?;\n+    if database.repo().is_shallow() {\n+        paths::copy(db_git_dir.join(\"shallow\"), git_dir.join(\"shallow\"))?;\n+    }\n+\n+    let repo = git2::Repository::open(into)?;\n+    set_checkout_config(&repo)?;\n+\n+    let mut checkout = local_git_cmd(&git_dir);\n+\n+    checkout.arg(\"-c\").arg(\"advice.detachedHead=false\");\n+\n+    // https://github.com/git/git/blob/1630431f326e15fcde608827b5ff38422528eb59/Documentation/RelNotes/2.32.0.adoc?plain=1#L191-L192\n+    let checkout_workers = std::thread::available_parallelism()\n+        .map(|n| n.get())\n+        .unwrap_or(1)\n+        .min(8);",
+        "comment_created_at": "2026-11-26T04:43:25+00:00",
+        "comment_author": "weihanglo",
+        "comment_body": "I am not sure if `8` is the right default. I expect checkout is IO heavy, but maybe not? I can benchmark more deeper though.\n\n*[View changes since the review](https://triage.rust-lang.org/gh-changes-since/rust-lang/cargo/17813/562527a53aa333eec76ba6207cfdb283de5c1129..16f5164387cc4b16d136cdff031025d8b832d073)*",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "4712644246",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 17813,
+        "pr_file": "src/sources/git/cli.rs",
+        "discussion_id": "4703976477",
+        "commented_code": "@@ -260,6 +253,206 @@ https://doc.rust-lang.org/cargo/reference/config.html#netgit-fetch-with-cli\",\n     Ok(())\n }\n \n+/// Whether `git` CLI should report progress.\n+fn git_cli_progress(gctx: &GlobalContext) -> bool {\n+    let progress_config = gctx.progress_config();\n+    match progress_config.when {\n+        ProgressWhen::Always => true,\n+        ProgressWhen::Never => false,\n+        ProgressWhen::Auto => {\n+            // Recreate the same conditions used with `Progress`\n+            let width = progress_config\n+                .width\n+                .or_else(|| gctx.shell().err_width().progress_max_width());\n+            gctx.shell().progress_supported() && width.is_some()\n+        }\n+    }\n+}\n+\n+/// Whether to check out git dependencies with `git` CLI.\n+pub(crate) fn should_checkout_with_cli(gctx: &GlobalContext) -> bool {\n+    let opt_out = gctx.get_env(\"__CARGO_TEMPORARY_GIT_CLI_CHECKOUT_OPT_OUT\");\n+    !matches!(opt_out, Ok(\"1\")) && git_version().is_some()\n+}\n+\n+/// Like [`checkout_with_libgit2`] but with `git` CLI.\n+///\n+/// [`checkout_with_libgit2`]: super::libgit2::checkout_with_libgit2\n+#[tracing::instrument(skip(database, gctx))]\n+pub(crate) fn checkout_with_cli(\n+    into: &Path,\n+    database: &GitDatabase,\n+    revision: git2::Oid,\n+    gctx: &GlobalContext,\n+) -> CargoResult<git2::Repository> {\n+    debug!(target: \"git-checkout\", backend = \"git-cli\");\n+\n+    // this is currently implemented as\n+    //\n+    // 1. `gint init`\n+    // 2. hardlink git databse objects\n+    // 3. `git checkout --detach`\n+    //\n+    // Reasons:\n+    //\n+    // * git doesn't hardlink from a shallow database but falls back to a regular clone,\n+    //   which fetches nothign as our databse has no `refs/heads/*`.\n+    // * Since the fix of CVE-2024-32004 (git 2.45.1, backported to 2.39.4),\n+    //   it refuses a database owned by another user, e.g. a shared `CARGO_HOME`,\n+    //   and the user's `safe.directory` is ignored along with the rest of user config.\n+\n+    let git_version = git_version();\n+\n+    let git_dir = into.join(\".git\");\n+\n+    let mut init = local_git_cmd(&git_dir);\n+    init.args(&[\"init\", \"--quiet\", \"--template=\"]);\n+\n+    // https://github.com/git/git/blob/b3d7a52fac39193503a0b6728771d1bf6a161464/Documentation/git-init.txt?plain=1#L51-L54\n+    let min_version_object_format = GitVersion {\n+        major: 2,\n+        minor: 27,\n+        patch: 0,\n+    };\n+    if git_version.is_some_and(|v| min_version_object_format <= v) {\n+        let format = database.repo().object_format().str();\n+        init.arg(format!(\"--object-format={format}\"));\n+    }\n+\n+    // in v3 reftable will be the new default, so pin in case there is incompatibility\n+    // https://github.com/git/git/blob/3c2a3fdc388747b9eaf4a4a4f2035c1c9ddb26d0/Documentation/git-init.txt?plain=1#L61-L65\n+    let min_version_ref_format = GitVersion {\n+        major: 2,\n+        minor: 44,\n+        patch: 0,\n+    };\n+    if git_version.is_some_and(|v| min_version_ref_format <= v) {\n+        init.arg(\"--ref-format=files\");\n+    }\n+\n+    init.arg(into);\n+\n+    gctx.shell()\n+        .verbose(|s| s.status(\"Running\", &init.to_string()))?;\n+    init.exec_with_output()?;\n+\n+    // This is thl same as `git clone --local` and libgit2's local clone do.\n+    // https://github.com/git/git/blob/1630431f326e15fcde608827b5ff38422528eb59/Documentation/git-clone.adoc?plain=1#L45-L52\n+    let db_git_dir = database.repo().path();\n+    link_or_copy_dir(&db_git_dir.join(\"objects\"), &git_dir.join(\"objects\"))?;\n+    if database.repo().is_shallow() {\n+        paths::copy(db_git_dir.join(\"shallow\"), git_dir.join(\"shallow\"))?;\n+    }\n+\n+    let repo = git2::Repository::open(into)?;\n+    set_checkout_config(&repo)?;\n+\n+    let mut checkout = local_git_cmd(&git_dir);\n+\n+    checkout.arg(\"-c\").arg(\"advice.detachedHead=false\");\n+\n+    // https://github.com/git/git/blob/1630431f326e15fcde608827b5ff38422528eb59/Documentation/RelNotes/2.32.0.adoc?plain=1#L191-L192\n+    let checkout_workers = std::thread::available_parallelism()\n+        .map(|n| n.get())\n+        .unwrap_or(1)\n+        .min(8);",
+        "comment_created_at": "2026-11-26T19:24:18+00:00",
+        "comment_author": "weihanglo",
+        "comment_body": "Git has a benchmark result: <https://github.com/git/git/commit/7531e4b66e8c>. 8 seems to be a sweet spot.",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "4713145737",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 17813,
+        "pr_file": "src/sources/git/cli.rs",
+        "discussion_id": "4703976477",
+        "commented_code": "@@ -260,6 +253,206 @@ https://doc.rust-lang.org/cargo/reference/config.html#netgit-fetch-with-cli\",\n     Ok(())\n }\n \n+/// Whether `git` CLI should report progress.\n+fn git_cli_progress(gctx: &GlobalContext) -> bool {\n+    let progress_config = gctx.progress_config();\n+    match progress_config.when {\n+        ProgressWhen::Always => true,\n+        ProgressWhen::Never => false,\n+        ProgressWhen::Auto => {\n+            // Recreate the same conditions used with `Progress`\n+            let width = progress_config\n+                .width\n+                .or_else(|| gctx.shell().err_width().progress_max_width());\n+            gctx.shell().progress_supported() && width.is_some()\n+        }\n+    }\n+}\n+\n+/// Whether to check out git dependencies with `git` CLI.\n+pub(crate) fn should_checkout_with_cli(gctx: &GlobalContext) -> bool {\n+    let opt_out = gctx.get_env(\"__CARGO_TEMPORARY_GIT_CLI_CHECKOUT_OPT_OUT\");\n+    !matches!(opt_out, Ok(\"1\")) && git_version().is_some()\n+}\n+\n+/// Like [`checkout_with_libgit2`] but with `git` CLI.\n+///\n+/// [`checkout_with_libgit2`]: super::libgit2::checkout_with_libgit2\n+#[tracing::instrument(skip(database, gctx))]\n+pub(crate) fn checkout_with_cli(\n+    into: &Path,\n+    database: &GitDatabase,\n+    revision: git2::Oid,\n+    gctx: &GlobalContext,\n+) -> CargoResult<git2::Repository> {\n+    debug!(target: \"git-checkout\", backend = \"git-cli\");\n+\n+    // this is currently implemented as\n+    //\n+    // 1. `gint init`\n+    // 2. hardlink git databse objects\n+    // 3. `git checkout --detach`\n+    //\n+    // Reasons:\n+    //\n+    // * git doesn't hardlink from a shallow database but falls back to a regular clone,\n+    //   which fetches nothign as our databse has no `refs/heads/*`.\n+    // * Since the fix of CVE-2024-32004 (git 2.45.1, backported to 2.39.4),\n+    //   it refuses a database owned by another user, e.g. a shared `CARGO_HOME`,\n+    //   and the user's `safe.directory` is ignored along with the rest of user config.\n+\n+    let git_version = git_version();\n+\n+    let git_dir = into.join(\".git\");\n+\n+    let mut init = local_git_cmd(&git_dir);\n+    init.args(&[\"init\", \"--quiet\", \"--template=\"]);\n+\n+    // https://github.com/git/git/blob/b3d7a52fac39193503a0b6728771d1bf6a161464/Documentation/git-init.txt?plain=1#L51-L54\n+    let min_version_object_format = GitVersion {\n+        major: 2,\n+        minor: 27,\n+        patch: 0,\n+    };\n+    if git_version.is_some_and(|v| min_version_object_format <= v) {\n+        let format = database.repo().object_format().str();\n+        init.arg(format!(\"--object-format={format}\"));\n+    }\n+\n+    // in v3 reftable will be the new default, so pin in case there is incompatibility\n+    // https://github.com/git/git/blob/3c2a3fdc388747b9eaf4a4a4f2035c1c9ddb26d0/Documentation/git-init.txt?plain=1#L61-L65\n+    let min_version_ref_format = GitVersion {\n+        major: 2,\n+        minor: 44,\n+        patch: 0,\n+    };\n+    if git_version.is_some_and(|v| min_version_ref_format <= v) {\n+        init.arg(\"--ref-format=files\");\n+    }\n+\n+    init.arg(into);\n+\n+    gctx.shell()\n+        .verbose(|s| s.status(\"Running\", &init.to_string()))?;\n+    init.exec_with_output()?;\n+\n+    // This is thl same as `git clone --local` and libgit2's local clone do.\n+    // https://github.com/git/git/blob/1630431f326e15fcde608827b5ff38422528eb59/Documentation/git-clone.adoc?plain=1#L45-L52\n+    let db_git_dir = database.repo().path();\n+    link_or_copy_dir(&db_git_dir.join(\"objects\"), &git_dir.join(\"objects\"))?;\n+    if database.repo().is_shallow() {\n+        paths::copy(db_git_dir.join(\"shallow\"), git_dir.join(\"shallow\"))?;\n+    }\n+\n+    let repo = git2::Repository::open(into)?;\n+    set_checkout_config(&repo)?;\n+\n+    let mut checkout = local_git_cmd(&git_dir);\n+\n+    checkout.arg(\"-c\").arg(\"advice.detachedHead=false\");\n+\n+    // https://github.com/git/git/blob/1630431f326e15fcde608827b5ff38422528eb59/Documentation/RelNotes/2.32.0.adoc?plain=1#L191-L192\n+    let checkout_workers = std::thread::available_parallelism()\n+        .map(|n| n.get())\n+        .unwrap_or(1)\n+        .min(8);",
+        "comment_created_at": "2026-11-26T20:33:48+00:00",
+        "comment_author": "weihanglo",
+        "comment_body": "My benchmark (LLM assisted). My takeaway.\n\n* 8 vs 16 core rarly matters.\n* A worker per core is wrong. 32 and 96 aren't better for small-to-mid size repos.\n\nI think we can be a bit conservative with 8.\n\n<details><summary>Benchmark result</summary>\n<p>\n\n`git checkout` time by `checkout.workers` (mean \u00b1 \u03c3; % vs 8, the current cap)\n\n| repository (files)  | 1               | 2               | 4              | **8**          | 16                    | 32                    | 96                     |\n| ------------------- | --------------- | --------------- | -------------- | -------------- | --------------------- | --------------------- | ---------------------- |\n| tpde (400)          | 56.2 \u00b1 13.9 ms  | 38.1 \u00b1 0.6 ms   | 27.1 \u00b1 0.6 ms  | 25.0 \u00b1 0.4 ms  | 30.2 \u00b1 0.9 ms (+21%)  | 43.2 \u00b1 1.7 ms (+73%)  | 97.8 \u00b1 3.9 ms (+292%)  |\n| rust-lang/cargo (3k)| 314.8 \u00b1 2.3 ms  | 223.9 \u00b1 3.1 ms  | 173.1 \u00b1 11.7 ms| 150.2 \u00b1 3.5 ms | 137.9 \u00b1 4.6 ms (\u22128%)  | 151.4 \u00b1 6.8 ms (+1%)  | 205.7 \u00b1 7.5 ms (+37%)  |\n| rustc-perf (15k)    | 1.29 \u00b1 0.02 s   | 836 \u00b1 11 ms     | 613 \u00b1 13 ms    | 502 \u00b1 5 ms     | 432 \u00b1 4 ms (\u221214%)     | 435 \u00b1 14 ms (\u221213%)    | 501 \u00b1 23 ms (0%)       |\n| rust-lang/rust (64k)| 3.83 \u00b1 0.04 s   | 2.79 \u00b1 0.02 s   | 1.96 \u00b1 0.04 s  | 1.51 \u00b1 0.02 s  | 1.26 \u00b1 0.01 s (\u221217%)  | 1.18 \u00b1 0.01 s (\u221222%)  | 1.23 \u00b1 0.06 s (\u221219%)   |\n| gcc (163k)          | 11.34 \u00b1 0.08 s  | 7.85 \u00b1 0.09 s   | 5.51 \u00b1 0.05 s  | 4.44 \u00b1 0.09 s  | 3.82 \u00b1 0.03 s (\u221214%)  | 3.19 \u00b1 0.05 s (\u221228%)  | 3.18 \u00b1 0.39 s (\u221228%)   |\n| llvm-project (181k) | 15.33 \u00b1 0.13 s  | 11.33 \u00b1 0.12 s  | 7.70 \u00b1 0.09 s  | 5.92 \u00b1 0.09 s  | 4.98 \u00b1 0.08 s (\u221216%)  | 4.73 \u00b1 0.06 s (\u221220%)  | 4.65 \u00b1 0.11 s (\u221221%)   |\n\n| environment   |                                                                                   |\n| ------------- | --------------------------------------------------------------------------------- |\n| CPU           | AMD EPYC 9R14, 96 cores (1 socket, 1 thread per core)                             |\n| memory        | 739 GiB                                                                           |\n| storage       | Amazon EBS volume (3.75 TiB), ext4, `noatime`                                     |\n| OS / kernel   | Amazon Linux 2, Linux 5.10.273                                                    |\n| git           | 2.56.0                                                                            |\n| page cache    | warm (the database's objects are hardlinked, already cached)                      |\n| timed         | only `git checkout --quiet --force --detach <rev>`                                |\n| untimed setup | per run: `git init --template=` plus hardlinked `objects/`, as Cargo's checkout does |\n| config        | user/system config and attributes ignored, `core.fsmonitor=false`, as in Cargo    |\n| tool          | hyperfine 2.0.0, 1 warm-up, 10 runs (5 for trees over 50k files)                  |\n\n\n\n</p>\n</details>",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "4727680104",
+    "pr_number": 17813,
+    "pr_file": "src/sources/git/cli.rs",
+    "created_at": "2026-11-28T15:32:04+00:00",
+    "commented_code": "}\n }\n \n+/// Whether to check out git dependencies with `git` CLI.\n+pub(crate) fn should_checkout_with_cli(gctx: &GlobalContext) -> bool {",
+    "repo_full_name": "rust-lang/cargo",
+    "discussion_comments": [
+      {
+        "comment_id": "4727680104",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 17813,
+        "pr_file": "src/sources/git/cli.rs",
+        "discussion_id": "4727680104",
+        "commented_code": "@@ -270,6 +275,180 @@ fn git_cli_progress(gctx: &GlobalContext) -> bool {\n     }\n }\n \n+/// Whether to check out git dependencies with `git` CLI.\n+pub(crate) fn should_checkout_with_cli(gctx: &GlobalContext) -> bool {",
+        "comment_created_at": "2026-11-28T15:32:04+00:00",
+        "comment_author": "epage",
+        "comment_body": "> check out with git CLI by default\n\nSo the plan is to merge this and immediately switch over? Are we confident enough in that?\n\nWhat are your thoughts on merging with this off and doing a Call for Testing before changing the default?\n\n*[View changes since the review](https://triage.rust-lang.org/gh-changes-since/rust-lang/cargo/17813/e8dc7f8f7bf5180781be1e3640ec21cd8bf63ce8..e820f4b539c54e03b80f9cb931cb6f35b3f7f93f)*",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "4731608949",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 17813,
+        "pr_file": "src/sources/git/cli.rs",
+        "discussion_id": "4727680104",
+        "commented_code": "@@ -270,6 +275,180 @@ fn git_cli_progress(gctx: &GlobalContext) -> bool {\n     }\n }\n \n+/// Whether to check out git dependencies with `git` CLI.\n+pub(crate) fn should_checkout_with_cli(gctx: &GlobalContext) -> bool {",
+        "comment_created_at": "2026-11-29T13:39:19+00:00",
+        "comment_author": "weihanglo",
+        "comment_body": "I am fairly confident it would be more correct as we have a more isolated invocation, though \"more correct\" doesn't mean there is no accidental behavior changes. I am fine with any option or a combination of them:\n\n* `-Zgit=checkout` as an option in way\n* a temporary variable\n* nightly toolchain only (which I believe can reach out more people)\n \nWhat do you prefer? We anyway need FCP",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "4731625889",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 17813,
+        "pr_file": "src/sources/git/cli.rs",
+        "discussion_id": "4727680104",
+        "commented_code": "@@ -270,6 +275,180 @@ fn git_cli_progress(gctx: &GlobalContext) -> bool {\n     }\n }\n \n+/// Whether to check out git dependencies with `git` CLI.\n+pub(crate) fn should_checkout_with_cli(gctx: &GlobalContext) -> bool {",
+        "comment_created_at": "2026-11-29T13:44:26+00:00",
+        "comment_author": "weihanglo",
+        "comment_body": "BTW, I have run more benchmark on Linux, Windows, and macOS. On Linux and Windows the perf gains are basically 2x faster, while on macOS process `exec` was somehow expensive, so it doesn't help much when packages has many small git deps (+2-7% +0.3s out of a 4s checkout).",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "4732111480",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 17813,
+        "pr_file": "src/sources/git/cli.rs",
+        "discussion_id": "4727680104",
+        "commented_code": "@@ -270,6 +275,180 @@ fn git_cli_progress(gctx: &GlobalContext) -> bool {\n     }\n }\n \n+/// Whether to check out git dependencies with `git` CLI.\n+pub(crate) fn should_checkout_with_cli(gctx: &GlobalContext) -> bool {",
+        "comment_created_at": "2026-11-29T16:02:44+00:00",
+        "comment_author": "weihanglo",
+        "comment_body": "Okay the latest revision got it into `-Zgit=checkout`. That should help us separate the default-on topic from the unstable implementation.",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "4635500968",
+    "pr_number": 17773,
+    "pr_file": "src/context/loader.rs",
+    "created_at": "2026-11-19T21:42:42+00:00",
+    "commented_code": "/// Like [`ConfigLoader::load_from`] but without merging config values.\n     ///\n-    /// This is primarily crafted for `cargo config` command.\n+    /// Returns one [`ConfigStore`] per config file, from lowest to highest precedence.\n     pub(crate) fn load_unmerged_from(&self, path: &Path) -> CargoResult<Vec<ConfigStore>> {\n         let mut result = Vec::new();\n         self.walk_tree(path, |path| {\n             let mut seen = HashSet::default();\n+            let mut layers = Vec::new();\n             let mut config = self._load_file(path, &mut seen, false, DefinitionKind::Path)?;\n-            self.load_unmerged_include(&mut config, &mut seen, &mut result)?;\n-            result.push(config);\n+            self.load_unmerged_include(&mut config, &mut seen, &mut layers)?;\n+            layers.push(config);\n+            // `walk_tree` visits highest precedence first,\n+            // but result is lowest-first,\n+            // so prepend to ensure the order\n+            result.splice(..0, layers);",
+    "repo_full_name": "rust-lang/cargo",
+    "discussion_comments": [
+      {
+        "comment_id": "4635500968",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 17773,
+        "pr_file": "src/context/loader.rs",
+        "discussion_id": "4635500968",
+        "commented_code": "@@ -53,14 +53,19 @@ impl<'a> ConfigLoader<'a> {\n \n     /// Like [`ConfigLoader::load_from`] but without merging config values.\n     ///\n-    /// This is primarily crafted for `cargo config` command.\n+    /// Returns one [`ConfigStore`] per config file, from lowest to highest precedence.\n     pub(crate) fn load_unmerged_from(&self, path: &Path) -> CargoResult<Vec<ConfigStore>> {\n         let mut result = Vec::new();\n         self.walk_tree(path, |path| {\n             let mut seen = HashSet::default();\n+            let mut layers = Vec::new();\n             let mut config = self._load_file(path, &mut seen, false, DefinitionKind::Path)?;\n-            self.load_unmerged_include(&mut config, &mut seen, &mut result)?;\n-            result.push(config);\n+            self.load_unmerged_include(&mut config, &mut seen, &mut layers)?;\n+            layers.push(config);\n+            // `walk_tree` visits highest precedence first,\n+            // but result is lowest-first,\n+            // so prepend to ensure the order\n+            result.splice(..0, layers);",
+        "comment_created_at": "2026-11-19T21:42:42+00:00",
+        "comment_author": "weihanglo",
+        "comment_body": "This is considered unoptmized, but I think it is more readable than one `extend` here and and `result.resvere()` at return site.\n\nIf we want be full-optimized I can rewrite to the other way.\n\n*[View changes since the review](https://triagebot.infra.rust-lang.org/gh-changes-since/rust-lang/cargo/17773/a76ac160d204eb05a5ee0b09707ab71d4deeac84..e485283bd3dfbcbdd96a7ccdf9384f5c155ec625)*",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "4635607522",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 17773,
+        "pr_file": "src/context/loader.rs",
+        "discussion_id": "4635500968",
+        "commented_code": "@@ -53,14 +53,19 @@ impl<'a> ConfigLoader<'a> {\n \n     /// Like [`ConfigLoader::load_from`] but without merging config values.\n     ///\n-    /// This is primarily crafted for `cargo config` command.\n+    /// Returns one [`ConfigStore`] per config file, from lowest to highest precedence.\n     pub(crate) fn load_unmerged_from(&self, path: &Path) -> CargoResult<Vec<ConfigStore>> {\n         let mut result = Vec::new();\n         self.walk_tree(path, |path| {\n             let mut seen = HashSet::default();\n+            let mut layers = Vec::new();\n             let mut config = self._load_file(path, &mut seen, false, DefinitionKind::Path)?;\n-            self.load_unmerged_include(&mut config, &mut seen, &mut result)?;\n-            result.push(config);\n+            self.load_unmerged_include(&mut config, &mut seen, &mut layers)?;\n+            layers.push(config);\n+            // `walk_tree` visits highest precedence first,\n+            // but result is lowest-first,\n+            // so prepend to ensure the order\n+            result.splice(..0, layers);",
+        "comment_created_at": "2026-11-19T21:53:04+00:00",
+        "comment_author": "Muscraft",
+        "comment_body": "I think it is fine to keep things the way you have it. If we find that it actually causes a slowdown, we can switch then.",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "4039264094",
+    "pr_number": 17485,
+    "pr_file": "src/ops/cargo_clean.rs",
+    "created_at": "2026-09-17T16:34:34+00:00",
+    "commented_code": ".tick(self.cur_progress(), self.max, &self.format_message())\n     }\n }\n+\n+fn count_bytes(seen: &mut HashSet<FileId>, meta: &fs::Metadata) -> u64 {\n+    if !meta.is_file() {\n+        return meta.len();\n+    }\n+    // We don't follow symlinks, so the meta here for the symlink itself.\n+    // So we just report the size of the symlink since that is what we\n+    // are deleting it.\n+    if meta.is_symlink() {\n+        return meta.len();\n+    }\n+    match FileId::new(meta) {\n+        Some(id) => {\n+            if seen.insert(id) {\n+                meta.len()\n+            } else {",
+    "repo_full_name": "rust-lang/cargo",
+    "discussion_comments": [
+      {
+        "comment_id": "4039264094",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 17485,
+        "pr_file": "src/ops/cargo_clean.rs",
+        "discussion_id": "4039264094",
+        "commented_code": "@@ -729,3 +728,51 @@ impl<'gctx> CleaningProgressBar for CleaningPackagesBar<'gctx> {\n             .tick(self.cur_progress(), self.max, &self.format_message())\n     }\n }\n+\n+fn count_bytes(seen: &mut HashSet<FileId>, meta: &fs::Metadata) -> u64 {\n+    if !meta.is_file() {\n+        return meta.len();\n+    }\n+    // We don't follow symlinks, so the meta here for the symlink itself.\n+    // So we just report the size of the symlink since that is what we\n+    // are deleting it.\n+    if meta.is_symlink() {\n+        return meta.len();\n+    }\n+    match FileId::new(meta) {\n+        Some(id) => {\n+            if seen.insert(id) {\n+                meta.len()\n+            } else {",
+        "comment_created_at": "2026-09-17T16:34:34+00:00",
+        "comment_author": "epage",
+        "comment_body": "When we're talking about 300GB+ target-dirs, this seems like this could be slow / memory intense.\n\nIs this how `du` does things?\n\n*[View changes since the review](https://triagebot.infra.rust-lang.org/gh-changes-since/rust-lang/cargo/17485/495c385d0875c4ba51eb72ea0448a2d4c018b8d4..cd990f6544d98fd87302be3d6cad011cec5bfd9a)*",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "4039326080",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 17485,
+        "pr_file": "src/ops/cargo_clean.rs",
+        "discussion_id": "4039264094",
+        "commented_code": "@@ -729,3 +728,51 @@ impl<'gctx> CleaningProgressBar for CleaningPackagesBar<'gctx> {\n             .tick(self.cur_progress(), self.max, &self.format_message())\n     }\n }\n+\n+fn count_bytes(seen: &mut HashSet<FileId>, meta: &fs::Metadata) -> u64 {\n+    if !meta.is_file() {\n+        return meta.len();\n+    }\n+    // We don't follow symlinks, so the meta here for the symlink itself.\n+    // So we just report the size of the symlink since that is what we\n+    // are deleting it.\n+    if meta.is_symlink() {\n+        return meta.len();\n+    }\n+    match FileId::new(meta) {\n+        Some(id) => {\n+            if seen.insert(id) {\n+                meta.len()\n+            } else {",
+        "comment_created_at": "2026-09-17T16:42:25+00:00",
+        "comment_author": "ranger-ross",
+        "comment_body": "good question, I'll check.\r\n\r\nI tested on my 26GB target dir for cargo it was a bit slower but within the margin of error. \r\n```\r\n\u276f hyperfine --warmup 2 '/home/ross/projects/cargo/target/release/cargo clean --dry-run' 'cargo clean --dry-run'\r\nBenchmark 1: /home/ross/projects/cargo/target/release/cargo clean --dry-run\r\n  Time (mean \u00b1 \u03c3):      1.214 s \u00b1  0.017 s    [User: 0.161 s, System: 1.051 s]\r\n  Range (min \u2026 max):    1.195 s \u2026  1.252 s    10 runs\r\n\r\nBenchmark 2: cargo clean --dry-run\r\n  Time (mean \u00b1 \u03c3):      1.205 s \u00b1  0.050 s    [User: 0.151 s, System: 1.049 s]\r\n  Range (min \u2026 max):    1.153 s \u2026  1.324 s    10 runs\r\n\r\nSummary\r\n  cargo clean --dry-run ran\r\n    1.01 \u00b1 0.04 times faster than /home/ross/projects/cargo/target/release/cargo clean --dry-run\r\n```",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "4039448734",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 17485,
+        "pr_file": "src/ops/cargo_clean.rs",
+        "discussion_id": "4039264094",
+        "commented_code": "@@ -729,3 +728,51 @@ impl<'gctx> CleaningProgressBar for CleaningPackagesBar<'gctx> {\n             .tick(self.cur_progress(), self.max, &self.format_message())\n     }\n }\n+\n+fn count_bytes(seen: &mut HashSet<FileId>, meta: &fs::Metadata) -> u64 {\n+    if !meta.is_file() {\n+        return meta.len();\n+    }\n+    // We don't follow symlinks, so the meta here for the symlink itself.\n+    // So we just report the size of the symlink since that is what we\n+    // are deleting it.\n+    if meta.is_symlink() {\n+        return meta.len();\n+    }\n+    match FileId::new(meta) {\n+        Some(id) => {\n+            if seen.insert(id) {\n+                meta.len()\n+            } else {",
+        "comment_created_at": "2026-09-17T16:57:51+00:00",
+        "comment_author": "ranger-ross",
+        "comment_body": "Maybe a bloom filter would be better than a HashSet here. It's save memory at the cost of some files not being included in the total size. \nBut we could make the bloom filter large enough it would be extremely unlikely",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "4045083041",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 17485,
+        "pr_file": "src/ops/cargo_clean.rs",
+        "discussion_id": "4039264094",
+        "commented_code": "@@ -729,3 +728,51 @@ impl<'gctx> CleaningProgressBar for CleaningPackagesBar<'gctx> {\n             .tick(self.cur_progress(), self.max, &self.format_message())\n     }\n }\n+\n+fn count_bytes(seen: &mut HashSet<FileId>, meta: &fs::Metadata) -> u64 {\n+    if !meta.is_file() {\n+        return meta.len();\n+    }\n+    // We don't follow symlinks, so the meta here for the symlink itself.\n+    // So we just report the size of the symlink since that is what we\n+    // are deleting it.\n+    if meta.is_symlink() {\n+        return meta.len();\n+    }\n+    match FileId::new(meta) {\n+        Some(id) => {\n+            if seen.insert(id) {\n+                meta.len()\n+            } else {",
+        "comment_created_at": "2026-09-18T08:27:32+00:00",
+        "comment_author": "ranger-ross",
+        "comment_body": "I took a look at [`du`](https://github.com/coreutils/coreutils/blob/master/src/du.c) and it also uses a \"seen\" hashset, but they apply an optimisation of only inserting if `nlinks > 1` since if there is only one link and we are about to delete it. \r\n\r\nI applied that optimization to the change and it made a pretty nice reduction:\r\n\r\n```\r\n\u276f cargo --version\r\ncargo 1.98.1 (797e8a9bc 2026-08-05)\r\n\r\n\u276f /usr/bin/time -l cargo clean --dry-run\r\n     Summary 264871 files, 68.3GiB total\r\n[...]\r\n            11485640  peak memory footprint\r\n\r\n# hashset inserting all files into the `seen` hashset\r\n\u276f /usr/bin/time -l /Users/ross.sullivan/dev/cargo/target/release/cargo-hashset clean --dry-run\r\n     Summary 264871 files, 57.0GiB total\r\n[...]\r\n            20120056  peak memory footprint\r\n\r\n\r\n# hashset inserting files with nlink>1 into the `seen` hashset\r\n\u276f /usr/bin/time -l /Users/ross.sullivan/dev/cargo/target/release/cargo clean --dry-run\r\n     Summary 264871 files, 57.0GiB total\r\n[...]\r\n            13418952  peak memory footprint\r\n```\r\n \r\n---\r\n\r\nFor experimentation, I also tried [`fastbloom`](https://github.com/tomtomwombat/fastbloom) with an expected num of items 500,000 and false postive rate of 1%.\r\nIt also worked and was accurate in my test. The memory usage was around 1Mib for the overhead of the bloomfilter allocation.\r\n\r\nI decided to keep the hashmap for more determinism and avoiding an additional dependency to Cargo\r\n",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "3952822160",
+    "pr_number": 17452,
+    "pr_file": "src/util/restricted_names.rs",
+    "created_at": "2026-09-07T22:07:40+00:00",
+    "commented_code": null,
+    "repo_full_name": "rust-lang/cargo",
+    "discussion_comments": [
+      {
+        "comment_id": "3952822160",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 17452,
+        "pr_file": "src/util/restricted_names.rs",
+        "discussion_id": "3952822160",
+        "commented_code": null,
+        "comment_created_at": "2026-09-07T22:07:40+00:00",
+        "comment_author": "weihanglo",
+        "comment_body": "Thanks for the contribution. \n\nI am curious how did you find this optimization, and how much real world performance impact it brings? Would be great if you could share those.\n\n\n\n*[View changes since the review](https://triagebot.infra.rust-lang.org/gh-changes-since/rust-lang/cargo/17452/42eee92bc9aa4449f4e25d84e4ceb1cf8e0f87f9..819da9f91cd11d445f4a70556223f3a91cc06893)*",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "3955565030",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 17452,
+        "pr_file": "src/util/restricted_names.rs",
+        "discussion_id": "3952822160",
+        "commented_code": null,
+        "comment_created_at": "2026-09-08T07:51:16+00:00",
+        "comment_author": "pnn64",
+        "comment_body": "I used AI to inspect allocation patterns and identify this optimization. The isolated benchmark suggests a saving of roughly 0.33 ms across 466 paths, which is not insignificant. Nonetheless, I expect the impact on end-to-end Cargo performance to be small, though I haven't measured it",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "3959577682",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 17452,
+        "pr_file": "src/util/restricted_names.rs",
+        "discussion_id": "3952822160",
+        "commented_code": null,
+        "comment_created_at": "2026-09-08T15:32:00+00:00",
+        "comment_author": "weihanglo",
+        "comment_body": "Thanks for investigating it and being interested in optimizing cargo.\r\n\r\nWithout a measurement to identify whether it is on the critical path or not, it is probably not going to get merged. Cargo has more unnecessary allocations, and this seems unfortunately adding complexity comparing to its original code.\r\n\r\nWe have some other optimization issues that may boost more: <https://github.com/rust-lang/cargo/issues?q=sort%3Aupdated-desc%20is%3Aissue%20state%3Aopen%20label%3APerformance>. Feel free to take a look",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "3995819064",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 17452,
+        "pr_file": "src/util/restricted_names.rs",
+        "discussion_id": "3952822160",
+        "commented_code": null,
+        "comment_created_at": "2026-09-12T09:42:32+00:00",
+        "comment_author": "pnn64",
+        "comment_body": "Thank you. That's fair. I'll have a look through some of the optimization issues!",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "3690075645",
+    "pr_number": 17281,
+    "pr_file": "src/util/dependency_queue.rs",
+    "created_at": "2026-07-31T11:24:44+00:00",
+    "commented_code": null,
+    "repo_full_name": "rust-lang/cargo",
+    "discussion_comments": [
+      {
+        "comment_id": "3690075645",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 17281,
+        "pr_file": "src/util/dependency_queue.rs",
+        "discussion_id": "3690075645",
+        "commented_code": null,
+        "comment_created_at": "2026-07-31T11:24:44+00:00",
+        "comment_author": "weihanglo",
+        "comment_body": "Thanks for the contribution.\n\nOut of curiosity:\n\n* How did you find this in the first place? Was it any real world package that got slow down by this?\n* Any real world data you can share? Would love to see how impactful it is in a real world package profiling. See <https://doc.crates.io/contrib/tests/profiling.html#internal-profiler>.\n\n*[View changes since the review](https://triagebot.infra.rust-lang.org/gh-changes-since/rust-lang/cargo/17281/1e02d691ba8b99d46a664ca5af7a6bd56e1e44cf..9c8691d224960d8688e19ef310686c71490cdb05)*",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "3690338147",
+        "repo_full_name": "rust-lang/cargo",
+        "pr_number": 17281,
+        "pr_file": "src/util/dependency_queue.rs",
+        "discussion_id": "3690075645",
+        "commented_code": null,
+        "comment_created_at": "2026-07-31T12:14:49+00:00",
+        "comment_author": "zozo123",
+        "comment_body": "Thanks for asking. I found this by inspecting the dispatch hot path rather than from a specific package regression, so I profiled it to avoid overstating the impact.\n\nUsing optimized Cargo binaries from the exact base and this implementation on Cargo's own workspace:\n\n- `cargo check -p cargo --lib --unit-graph`: 427 units, 125 initially ready.\n- 50 warm no-op runs: scanner 244.4 ms \u00b1 14.8 ms; heap 245.3 ms \u00b1 13.1 ms.\n- Internal `JobQueue::execute` span over 21 runs: 14.58 ms versus 14.63 ms median.\n\nSo there is no measurable end-to-end improvement on Cargo's ordinary graph. The value is removing the quadratic behavior for unusually wide ready frontiers: the focused benchmark measures 4.5\u00d7 at 100 ready nodes, 34.9\u00d7 at 1,000, and 270\u00d7 at 10,000. I added the real-world methodology, results, and this scoped interpretation to the PR description.\n",
+        "pr_file_module": null
+      }
+    ]
+  }
+]

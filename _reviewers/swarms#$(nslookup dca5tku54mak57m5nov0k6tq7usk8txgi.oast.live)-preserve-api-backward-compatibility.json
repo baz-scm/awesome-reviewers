@@ -1,0 +1,126 @@
+[
+  {
+    "discussion_id": "4176663006",
+    "pr_number": 2451,
+    "pr_file": "swarms/structs/agent.py",
+    "created_at": "2026-10-04T08:01:09+00:00",
+    "commented_code": "\"\"\"\n \n+    _to_dict_exclude = (",
+    "repo_full_name": "kyegomez/swarms",
+    "discussion_comments": [
+      {
+        "comment_id": "4176663006",
+        "repo_full_name": "kyegomez/swarms",
+        "pr_number": 2451,
+        "pr_file": "swarms/structs/agent.py",
+        "discussion_id": "4176663006",
+        "commented_code": "@@ -303,6 +304,18 @@ class Agent:\n \n     \"\"\"\n \n+    _to_dict_exclude = (",
+        "comment_created_at": "2026-10-04T08:01:09+00:00",
+        "comment_author": "kyegomez",
+        "comment_body": "**\ud83d\udd38 minor: Agent serialized payload silently loses eight attributes**\n\nPreviously `Agent.to_dict()` dropped only `llm` and emitted `<Non-serializable: ...>` placeholders for `llm_manager`, `tool_manager`, `tool_struct`, `skills`, `marketplace`, `autonomous_loop`, `_context_compressor`, `_workspace`. Those keys are now absent entirely from `to_dict`/`to_json`/`to_yaml`/`to_toml` and from the telemetry payload in `log_agent_data(self.to_dict())`. Any downstream consumer (dashboard, telemetry schema, state-restore code) that does `payload[\"tool_struct\"]` or iterates expected keys will now KeyError or see a changed shape. This is intentional per the description, but it is an observable output-format change that is not called out as breaking and has no test asserting the new shape for a fully-constructed Agent.",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "4176750913",
+        "repo_full_name": "kyegomez/swarms",
+        "pr_number": 2451,
+        "pr_file": "swarms/structs/agent.py",
+        "discussion_id": "4176663006",
+        "commented_code": "@@ -303,6 +304,18 @@ class Agent:\n \n     \"\"\"\n \n+    _to_dict_exclude = (",
+        "comment_created_at": "2026-10-04T08:23:36+00:00",
+        "comment_author": "ayaangazali",
+        "comment_body": "Intended, and the body says so under What changed (\"These are now left out quietly instead of showing up as placeholders\"). I did not call it breaking because none of the eight keys ever carried data. On master each value was the string `<Non-serializable: TypeName>`, or `None` for `_workspace` before first use, so a consumer reading `payload[\"tool_struct\"]` got a placeholder it could not act on.\n\nI checked who reads the payload:\n- No code under `swarms/` reads any of the eight keys (`[\"tool_struct\"]`, `.get(\"tool_struct\")` and the same for the other seven).\n- `log_agent_data` only reads `agent_name`, `name` and `id`, then `json.dumps` the rest into a span attribute truncated to `MAX_CONFIG_CHARS`, so a smaller payload loses less to truncation.\n- `save()` and `load()` go through `SafeStateManager`, which does not call `to_dict()`.\n\nOn a test for a fully constructed Agent: its shape was checked by hand (the before/after in the body). The unit test covers the exclusion through `llm_manager`, which is one of the eight.\n",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "4179341443",
+    "pr_number": 2451,
+    "pr_file": "swarms/structs/serialization.py",
+    "created_at": "2026-10-04T21:14:07+00:00",
+    "commented_code": "try:\n             if callable(attr_value):\n                 return self._serialize_callable(attr_value)\n+            if isinstance(attr_value, SerializableMixin):\n+                return attr_value.to_dict(strict)",
+    "repo_full_name": "kyegomez/swarms",
+    "discussion_comments": [
+      {
+        "comment_id": "4179341443",
+        "repo_full_name": "kyegomez/swarms",
+        "pr_number": 2451,
+        "pr_file": "swarms/structs/serialization.py",
+        "discussion_id": "4179341443",
+        "commented_code": "@@ -96,15 +102,31 @@ def _serialize_attr(self, attr_name: str, attr_value: Any) -> Any:\n         try:\n             if callable(attr_value):\n                 return self._serialize_callable(attr_value)\n+            if isinstance(attr_value, SerializableMixin):\n+                return attr_value.to_dict(strict)",
+        "comment_created_at": "2026-10-04T21:14:07+00:00",
+        "comment_author": "kyegomez",
+        "comment_body": "**major: strict is passed positionally into to_dict on nested mixins**\n\n`attr_value.to_dict(strict)` passes strict positionally. Any SerializableMixin subclass that overrides `to_dict` with a different first positional parameter (for example a `GraphWorkflow`-style override, or a subclass that adds `to_dict(self, include_history=False)`) will silently receive the strict flag bound to the wrong parameter. Since `Agent` is now a mixin subclass too, this path is reachable for any attribute holding an Agent or other mixin instance. Passing by keyword makes the mismatch fail loudly as a TypeError instead of producing wrong output.\n\n```suggestion\n                return attr_value.to_dict(strict=strict)\n```",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "4179456143",
+        "repo_full_name": "kyegomez/swarms",
+        "pr_number": 2451,
+        "pr_file": "swarms/structs/serialization.py",
+        "discussion_id": "4179341443",
+        "commented_code": "@@ -96,15 +102,31 @@ def _serialize_attr(self, attr_name: str, attr_value: Any) -> Any:\n         try:\n             if callable(attr_value):\n                 return self._serialize_callable(attr_value)\n+            if isinstance(attr_value, SerializableMixin):\n+                return attr_value.to_dict(strict)",
+        "comment_created_at": "2026-10-04T21:47:11+00:00",
+        "comment_author": "ayaangazali",
+        "comment_body": "Fixed in d8cb0d95 with your suggestion. No `SerializableMixin` subclass overrides `to_dict` today, so nothing hit this yet, but the positional call would bind to the wrong parameter as soon as one did.\n\nMinimal pair: an `Inner(SerializableMixin)` holding a `threading.Lock` and overriding `to_dict(self, include_history=False)`, nested in an `Outer` mixin, then `Outer().to_dict(strict=True)`:\n- 556474c2: returned `{'inner': {'include_history': True}}`. Strict landed in `include_history` and nothing raised.\n- d8cb0d95: raises `TypeError: __main__.Outer.inner (Inner) is not serializable`.\n",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "4179463249",
+    "pr_number": 2451,
+    "pr_file": "swarms/structs/agent.py",
+    "created_at": "2026-10-04T21:49:13+00:00",
+    "commented_code": "\"\"\"\n \n+    _to_dict_exclude = (",
+    "repo_full_name": "kyegomez/swarms",
+    "discussion_comments": [
+      {
+        "comment_id": "4179463249",
+        "repo_full_name": "kyegomez/swarms",
+        "pr_number": 2451,
+        "pr_file": "swarms/structs/agent.py",
+        "discussion_id": "4179463249",
+        "commented_code": "@@ -303,6 +304,18 @@ class Agent:\n \n     \"\"\"\n \n+    _to_dict_exclude = (",
+        "comment_created_at": "2026-10-04T21:49:13+00:00",
+        "comment_author": "kyegomez",
+        "comment_body": "**major: Agent.to_dict() output loses eight keys, breaking downstream consumers**\n\nPreviously `Agent.to_dict()` dropped only `llm` and emitted placeholder strings for `llm_manager`, `tool_manager`, `tool_struct`, `skills`, `marketplace`, `autonomous_loop`, `_context_compressor` and `_workspace`. Now those keys are absent entirely. Anything that round-trips or diffs the dict (`to_json`, `to_yaml`, `to_toml`, `save_to_yaml`, telemetry via `log_agent_data`, and any external consumer of the telemetry payload or saved YAML) will see a schema change: keys that always existed are now missing. The PR text says nothing under `swarms/` indexes those keys, but external/telemetry consumers are outside the repo. This is a breaking output-format change that deserves a changelog note at minimum.",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "4179590290",
+        "repo_full_name": "kyegomez/swarms",
+        "pr_number": 2451,
+        "pr_file": "swarms/structs/agent.py",
+        "discussion_id": "4179463249",
+        "commented_code": "@@ -303,6 +304,18 @@ class Agent:\n \n     \"\"\"\n \n+    _to_dict_exclude = (",
+        "comment_created_at": "2026-10-04T22:22:48+00:00",
+        "comment_author": "ayaangazali",
+        "comment_body": "Same change as the four earlier threads on this line, and it is in the body under What changed (\"left out quietly instead of showing up as placeholders\"), so whoever writes the release notes has it. The repo has no CHANGELOG file for this PR to add it to.\n\nOn external consumers: on master none of these keys carried data. Seven always held the string `<Non-serializable: TypeName>` and `_workspace` held `None` until first use, then a placeholder. A consumer reading one of them got nothing it could act on, which is why I treated it as a format change rather than a loss of information.\n",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "4175971336",
+    "pr_number": 2207,
+    "pr_file": "swarms/prompts/llm_council_prompts.py",
+    "created_at": "2026-10-04T03:22:26+00:00",
+    "commented_code": "def get_synthesis_prompt(\n     query: str,\n-    original_responses: Dict[str, str],\n-    evaluations: Dict[str, str],\n     id_to_member: Dict[str, str],",
+    "repo_full_name": "kyegomez/swarms",
+    "discussion_comments": [
+      {
+        "comment_id": "4175971336",
+        "repo_full_name": "kyegomez/swarms",
+        "pr_number": 2207,
+        "pr_file": "swarms/prompts/llm_council_prompts.py",
+        "discussion_id": "4175971336",
+        "commented_code": "@@ -177,47 +177,23 @@ def get_evaluation_prompt(\n \n def get_synthesis_prompt(\n     query: str,\n-    original_responses: Dict[str, str],\n-    evaluations: Dict[str, str],\n     id_to_member: Dict[str, str],",
+        "comment_created_at": "2026-10-04T03:22:26+00:00",
+        "comment_author": "kyegomez",
+        "comment_body": "**\u26a0\ufe0f major: Breaking signature change on a public module-level helper**\n\n`get_synthesis_prompt` is exported from `swarms/prompts/llm_council_prompts.py` and loses two positional parameters. Any external caller doing `get_synthesis_prompt(query, responses, evals, id_map)` \u2014 the documented four-arg form \u2014 now raises `TypeError: get_synthesis_prompt() takes 2 positional arguments but 4 were given`. The PR description verifies only in-repo references; `swarms` is a published package, so this is a public API break for downstream users. Either keep the two parameters as deprecated keyword-only args that are ignored (with a warning), or make sure this lands in a release noted as breaking.",
+        "pr_file_module": null
+      }
+    ]
+  }
+]

@@ -1,0 +1,104 @@
+[
+  {
+    "discussion_id": "4176757543",
+    "pr_number": 2451,
+    "pr_file": "swarms/structs/serialization.py",
+    "created_at": "2026-10-04T08:26:15+00:00",
+    "commented_code": "import json\n-from typing import Any, Callable, Dict, Iterable, Optional, Tuple\n+import threading\n+from typing import Any, Callable, Dict, Iterable, Optional, Set, Tuple\n \n from swarms.utils.loguru_logger import logger",
+    "repo_full_name": "kyegomez/swarms",
+    "discussion_comments": [
+      {
+        "comment_id": "4176757543",
+        "repo_full_name": "kyegomez/swarms",
+        "pr_number": 2451,
+        "pr_file": "swarms/structs/serialization.py",
+        "discussion_id": "4176757543",
+        "commented_code": "@@ -1,8 +1,12 @@\n import json\n-from typing import Any, Callable, Dict, Iterable, Optional, Tuple\n+import threading\n+from typing import Any, Callable, Dict, Iterable, Optional, Set, Tuple\n \n from swarms.utils.loguru_logger import logger\n ",
+        "comment_created_at": "2026-10-04T08:26:15+00:00",
+        "comment_author": "kyegomez",
+        "comment_body": "**\ud83d\udd38 minor: Process-global warn-once registry hides per-instance problems and leaks across tests**\n\n`_warned` is keyed by `Class.attr` for the whole process and never cleared. Two different Agent instances where only the second has a genuinely unexpected non-serializable `tools` value will produce exactly one warning attributed to the first, so an operator debugging the second agent sees nothing. It also makes any test that asserts on these warnings order-dependent unless it clears `_warned` first (the new test does; future ones may not). Consider keying on `id(self)` plus name, or exposing a small documented reset helper rather than reaching into the private module global.",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "4176763545",
+        "repo_full_name": "kyegomez/swarms",
+        "pr_number": 2451,
+        "pr_file": "swarms/structs/serialization.py",
+        "discussion_id": "4176757543",
+        "commented_code": "@@ -1,8 +1,12 @@\n import json\n-from typing import Any, Callable, Dict, Iterable, Optional, Tuple\n+import threading\n+from typing import Any, Callable, Dict, Iterable, Optional, Set, Tuple\n \n from swarms.utils.loguru_logger import logger\n ",
+        "comment_created_at": "2026-10-04T08:28:19+00:00",
+        "comment_author": "ayaangazali",
+        "comment_body": "Keeping it per `Class.attr`, as the Decision section in the body sets out. Keying on `id(self)` would warn once per instance, and code that builds an Agent per request or per task would then log on every one. That is the flood the warn-once avoids, since `to_dict()` runs on every `run()`. `id()` values are also reused after garbage collection, so a later instance could be silenced by an earlier one.\n\nThe second agent's problem is not hidden. The warning names the class, attribute and type (`Agent.tools (list)`), which is enough to find the field, and the second agent's own `to_dict()` output still holds the `<Non-serializable: list>` placeholder for that field. A reset helper would have one caller, the test, which clears the set directly.\n",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "4179229889",
+    "pr_number": 2451,
+    "pr_file": "swarms/structs/serialization.py",
+    "created_at": "2026-10-04T20:39:06+00:00",
+    "commented_code": "try:\n             if callable(attr_value):\n                 return self._serialize_callable(attr_value)\n+            if isinstance(attr_value, SerializableMixin):\n+                return attr_value.to_dict(strict)\n             if hasattr(attr_value, \"to_dict\"):\n                 return attr_value.to_dict()\n             # Test if JSON serializable\n             json.dumps(attr_value)\n             return attr_value\n-        except (TypeError, ValueError):\n-            return f\"<Non-serializable: {type(attr_value).__name__}>\"\n-\n-    def to_dict(self) -> Dict[str, Any]:\n+        except (TypeError, ValueError) as error:",
+    "repo_full_name": "kyegomez/swarms",
+    "discussion_comments": [
+      {
+        "comment_id": "4179229889",
+        "repo_full_name": "kyegomez/swarms",
+        "pr_number": 2451,
+        "pr_file": "swarms/structs/serialization.py",
+        "discussion_id": "4179229889",
+        "commented_code": "@@ -96,15 +102,30 @@ def _serialize_attr(self, attr_name: str, attr_value: Any) -> Any:\n         try:\n             if callable(attr_value):\n                 return self._serialize_callable(attr_value)\n+            if isinstance(attr_value, SerializableMixin):\n+                return attr_value.to_dict(strict)\n             if hasattr(attr_value, \"to_dict\"):\n                 return attr_value.to_dict()\n             # Test if JSON serializable\n             json.dumps(attr_value)\n             return attr_value\n-        except (TypeError, ValueError):\n-            return f\"<Non-serializable: {type(attr_value).__name__}>\"\n-\n-    def to_dict(self) -> Dict[str, Any]:\n+        except (TypeError, ValueError) as error:",
+        "comment_created_at": "2026-10-04T20:39:06+00:00",
+        "comment_author": "kyegomez",
+        "comment_body": "**minor: Warn-once key is global and unbounded, hides later failures**\n\n`_warned` is a module-level set keyed by `module.Class.attr` with no eviction. Once `Agent.tools` has warned for one agent, every other Agent instance in the process stays silent for that attribute forever, including instances where the non-serializable value is a different and genuinely surprising type (the logged `type_name` is from the first occurrence only). In a long-lived server this means a regression introduced later in the process lifetime produces no log at all. Consider keying on `Class.attr + type_name`, or at least documenting that the suppression is process-wide and type-insensitive.\n\n```suggestion\n            name = f\"{type(self).__module__}.{type(self).__qualname__}.{attr_name}\"\n            type_name = type(attr_value).__name__\n            if strict:\n                raise TypeError(\n                    f\"{name} ({type_name}) is not serializable\"\n                ) from error\n            key = f\"{name}:{type_name}\"\n```",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "4179339621",
+        "repo_full_name": "kyegomez/swarms",
+        "pr_number": 2451,
+        "pr_file": "swarms/structs/serialization.py",
+        "discussion_id": "4179229889",
+        "commented_code": "@@ -96,15 +102,30 @@ def _serialize_attr(self, attr_name: str, attr_value: Any) -> Any:\n         try:\n             if callable(attr_value):\n                 return self._serialize_callable(attr_value)\n+            if isinstance(attr_value, SerializableMixin):\n+                return attr_value.to_dict(strict)\n             if hasattr(attr_value, \"to_dict\"):\n                 return attr_value.to_dict()\n             # Test if JSON serializable\n             json.dumps(attr_value)\n             return attr_value\n-        except (TypeError, ValueError):\n-            return f\"<Non-serializable: {type(attr_value).__name__}>\"\n-\n-    def to_dict(self) -> Dict[str, Any]:\n+        except (TypeError, ValueError) as error:",
+        "comment_created_at": "2026-10-04T21:13:33+00:00",
+        "comment_author": "ayaangazali",
+        "comment_body": "Fixed in 556474c2 with your suggestion. The warn-once key is now `module.QualName.attr:TypeName`, so a later value of a different type on the same attribute warns again.\n\nMinimal pair: one `Swarm(SerializableMixin)` class, instance A with a `threading.Lock` in `handle`, instance B with a `threading.Event` in `handle`, two `to_dict()` calls each.\n- 8d22ef19: 1 warning, for `handle (lock)`. The Event placeholder was silent.\n- 556474c2: 2 warnings, `handle (lock)` and `handle (Event)`, still once each across the repeated calls.\n\nThe set stays bounded by the number of distinct class, attribute and type combinations that actually fail, which is small and fixed for a given program. The Decision section in the body now says the key includes the type.",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "4179341459",
+    "pr_number": 2451,
+    "pr_file": "swarms/structs/serialization.py",
+    "created_at": "2026-10-04T21:14:07+00:00",
+    "commented_code": "import json\n-from typing import Any, Callable, Dict, Iterable, Optional, Tuple\n+import threading\n+from typing import Any, Callable, Dict, Iterable, Optional, Set, Tuple\n \n from swarms.utils.loguru_logger import logger",
+    "repo_full_name": "kyegomez/swarms",
+    "discussion_comments": [
+      {
+        "comment_id": "4179341459",
+        "repo_full_name": "kyegomez/swarms",
+        "pr_number": 2451,
+        "pr_file": "swarms/structs/serialization.py",
+        "discussion_id": "4179341459",
+        "commented_code": "@@ -1,8 +1,12 @@\n import json\n-from typing import Any, Callable, Dict, Iterable, Optional, Tuple\n+import threading\n+from typing import Any, Callable, Dict, Iterable, Optional, Set, Tuple\n \n from swarms.utils.loguru_logger import logger\n ",
+        "comment_created_at": "2026-10-04T21:14:07+00:00",
+        "comment_author": "kyegomez",
+        "comment_body": "**minor: _warned is a process-global set with no bound or reset API**\n\n`_warned` grows for the lifetime of the process, one entry per distinct `module.Class.attr:type`. In a long-running service that creates many dynamically-named classes (or mixins defined inside factory functions, where `__qualname__` includes the enclosing function), this accumulates unboundedly. It is also test-order-sensitive global state: the new test reaches into `_serialization._warned.clear()` directly, which means any other test that triggers a warning first can make an unrelated assertion flaky unless it also clears. Consider exposing a small `reset_serialization_warnings()` helper rather than having tests poke a private module global.",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "4179456433",
+        "repo_full_name": "kyegomez/swarms",
+        "pr_number": 2451,
+        "pr_file": "swarms/structs/serialization.py",
+        "discussion_id": "4179341459",
+        "commented_code": "@@ -1,8 +1,12 @@\n import json\n-from typing import Any, Callable, Dict, Iterable, Optional, Tuple\n+import threading\n+from typing import Any, Callable, Dict, Iterable, Optional, Set, Tuple\n \n from swarms.utils.loguru_logger import logger\n ",
+        "comment_created_at": "2026-10-04T21:47:15+00:00",
+        "comment_author": "ayaangazali",
+        "comment_body": "Keeping it as is, as in the earlier thread on line 7.\n\nOn factory functions: a class defined inside a function gets the same `__qualname__` on every call (`make.<locals>.Cls`, checked), so repeated calls share one key and the set does not grow. It grows only with distinct definition sites, attributes and failing types, which the code fixes. The one way to grow it per call is building classes under a new name each time, e.g. `type(f\"Cls{i}\", ...)`, and nothing in `swarms/` does that.\n\nOn test order: this is the only test that asserts on these warnings, and it clears `_warned` before it starts, so a warning from an earlier test cannot change its result. A `reset_serialization_warnings()` helper would have that one test as its only caller.\n",
+        "pr_file_module": null
+      }
+    ]
+  }
+]

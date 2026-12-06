@@ -1,0 +1,146 @@
+[
+  {
+    "discussion_id": "4175971981",
+    "pr_number": 2208,
+    "pr_file": "tests/test_main_features.py",
+    "created_at": "2026-10-04T03:22:37+00:00",
+    "commented_code": "if __name__ == \"__main__\":\n     run_all_tests()\n+\n+\n+def _pge_record(agent, calls):\n+    \"\"\"Replace an agent's run() with a stub that records the context it got.\"\"\"\n+    name = agent.agent_name\n+    turns = [0]\n+\n+    def _run(task=None, messages=None, **kwargs):\n+        turns[0] += 1\n+        answer = f\"{name}-answer-{turns[0]}\"\n+        calls.append(\n+            {\n+                \"agent\": name,\n+                \"task\": task,\n+                \"messages\": list(messages or []),\n+                \"answer\": answer,\n+            }\n+        )\n+        agent.short_memory.add(role=name, content=answer)\n+        return answer\n+\n+    agent.run = _run\n+    return agent\n+\n+\n+def _pge_agent(name):\n+    \"\"\"A real, offline agent that makes no network call.\"\"\"\n+    return Agent(\n+        agent_name=name,\n+        agent_description=f\"Recording {name}\",\n+        model_name=\"gpt-4o\",\n+        max_loops=1,\n+        persistent_memory=False,\n+        print_on=False,\n+        autosave=False,\n+    )\n+\n+\n+def _pge_harness(tmp_path):\n+    \"\"\"A harness whose three agents all record what they were sent.\"\"\"\n+    calls = []\n+    planner = _pge_record(_pge_agent(\"Planner\"), calls)\n+    generator = _pge_record(_pge_agent(\"Generator\"), calls)\n+    evaluator = _pge_record(_pge_agent(\"Evaluator\"), calls)\n+\n+    harness = PlannerGeneratorEvaluator(\n+        planner_agent=planner,\n+        generator_agent=generator,\n+        evaluator_agent=evaluator,\n+        working_directory=str(tmp_path),\n+        shared_state_path=str(tmp_path / \"shared_state.md\"),\n+        max_steps=1,\n+        max_retries_per_step=1,\n+        verbose=False,\n+    )\n+    return harness, calls\n+\n+\n+def _pge_for(calls, name):\n+    \"\"\"Every recorded call made by one agent, in order.\"\"\"\n+    return [c for c in calls if c[\"agent\"] == name]\n+\n+\n+def test_no_call_pastes_the_shared_state_file_into_its_task(tmp_path):\n+    \"\"\"The audit log stops being the prompt.\"\"\"\n+    harness, calls = _pge_harness(tmp_path)\n+    harness.run(\"build a small thing\")\n+\n+    assert calls, \"no agent was called\"\n+    for call in calls:\n+        assert \"--- SHARED STATE ---\" not in str(call[\"task\"])\n+        assert \"PGE Harness Shared State\" not in str(call[\"task\"])\n+\n+\n+def test_every_call_receives_typed_turns(tmp_path):\n+    \"\"\"History arrives as chat turns rather than one interpolated blob.\"\"\"\n+    harness, calls = _pge_harness(tmp_path)\n+    harness.run(\"build a small thing\")\n+\n+    for call in calls:\n+        assert isinstance(call[\"messages\"], list)\n+        for message in call[\"messages\"]:\n+            assert isinstance(message, dict)\n+            assert message[\"role\"] in (\"user\", \"assistant\")\n+            assert isinstance(message[\"content\"], str)\n+\n+\n+def test_the_planner_reads_the_user_task_as_a_turn(tmp_path):\n+    \"\"\"The task reaches the planner from the conversation, not the prompt.\"\"\"\n+    harness, calls = _pge_harness(tmp_path)\n+    harness.run(\"a very distinctive task about tungsten\")\n+\n+    first = _pge_for(calls, \"Planner\")[0]\n+    turns = \"\n\".join(m[\"content\"] for m in first[\"messages\"])\n+\n+    assert \"a very distinctive task about tungsten\" in turns\n+    assert \"a very distinctive task about tungsten\" not in str(\n+        first[\"task\"]\n+    )\n+\n+\n+def test_the_generator_reads_the_plan_as_a_turn(tmp_path):\n+    \"\"\"The plan is attributed to the Planner instead of pasted anonymously.\"\"\"\n+    harness, calls = _pge_harness(tmp_path)\n+    harness.run(\"build a small thing\")\n+\n+    plan = _pge_for(calls, \"Planner\")[0][\"answer\"]\n+    generator = _pge_for(calls, \"Generator\")[0]\n+    turns = \"\n\".join(m[\"content\"] for m in generator[\"messages\"])\n+\n+    assert f\"Planner: {plan}\" in turns\n+    assert plan not in str(generator[\"task\"])\n+\n+\n+def test_the_evaluator_reads_the_generator_output_as_a_turn(tmp_path):\n+    \"\"\"The evaluator scores a turn it can attribute to the generator.\"\"\"\n+    harness, calls = _pge_harness(tmp_path)\n+    harness.run(\"build a small thing\")\n+\n+    generator_answers = [\n+        c[\"answer\"] for c in _pge_for(calls, \"Generator\")\n+    ]\n+    evaluator_turns = \"\n\".join(\n+        m[\"content\"]\n+        for c in _pge_for(calls, \"Evaluator\")\n+        for m in c[\"messages\"]\n+    )\n+\n+    assert any(\n+        answer in evaluator_turns for answer in generator_answers\n+    )\n+\n+\n+def test_an_agent_sees_its_own_prior_output_as_assistant(tmp_path):\n+    \"\"\"An agent's own output must not come back labelled as the user's.\"\"\"\n+    harness, calls = _pge_harness(tmp_path)",
+    "repo_full_name": "kyegomez/swarms",
+    "discussion_comments": [
+      {
+        "comment_id": "4175971981",
+        "repo_full_name": "kyegomez/swarms",
+        "pr_number": 2208,
+        "pr_file": "tests/test_main_features.py",
+        "discussion_id": "4175971981",
+        "commented_code": "@@ -871,3 +874,164 @@ def run_all_tests():\n \n if __name__ == \"__main__\":\n     run_all_tests()\n+\n+\n+def _pge_record(agent, calls):\n+    \"\"\"Replace an agent's run() with a stub that records the context it got.\"\"\"\n+    name = agent.agent_name\n+    turns = [0]\n+\n+    def _run(task=None, messages=None, **kwargs):\n+        turns[0] += 1\n+        answer = f\"{name}-answer-{turns[0]}\"\n+        calls.append(\n+            {\n+                \"agent\": name,\n+                \"task\": task,\n+                \"messages\": list(messages or []),\n+                \"answer\": answer,\n+            }\n+        )\n+        agent.short_memory.add(role=name, content=answer)\n+        return answer\n+\n+    agent.run = _run\n+    return agent\n+\n+\n+def _pge_agent(name):\n+    \"\"\"A real, offline agent that makes no network call.\"\"\"\n+    return Agent(\n+        agent_name=name,\n+        agent_description=f\"Recording {name}\",\n+        model_name=\"gpt-4o\",\n+        max_loops=1,\n+        persistent_memory=False,\n+        print_on=False,\n+        autosave=False,\n+    )\n+\n+\n+def _pge_harness(tmp_path):\n+    \"\"\"A harness whose three agents all record what they were sent.\"\"\"\n+    calls = []\n+    planner = _pge_record(_pge_agent(\"Planner\"), calls)\n+    generator = _pge_record(_pge_agent(\"Generator\"), calls)\n+    evaluator = _pge_record(_pge_agent(\"Evaluator\"), calls)\n+\n+    harness = PlannerGeneratorEvaluator(\n+        planner_agent=planner,\n+        generator_agent=generator,\n+        evaluator_agent=evaluator,\n+        working_directory=str(tmp_path),\n+        shared_state_path=str(tmp_path / \"shared_state.md\"),\n+        max_steps=1,\n+        max_retries_per_step=1,\n+        verbose=False,\n+    )\n+    return harness, calls\n+\n+\n+def _pge_for(calls, name):\n+    \"\"\"Every recorded call made by one agent, in order.\"\"\"\n+    return [c for c in calls if c[\"agent\"] == name]\n+\n+\n+def test_no_call_pastes_the_shared_state_file_into_its_task(tmp_path):\n+    \"\"\"The audit log stops being the prompt.\"\"\"\n+    harness, calls = _pge_harness(tmp_path)\n+    harness.run(\"build a small thing\")\n+\n+    assert calls, \"no agent was called\"\n+    for call in calls:\n+        assert \"--- SHARED STATE ---\" not in str(call[\"task\"])\n+        assert \"PGE Harness Shared State\" not in str(call[\"task\"])\n+\n+\n+def test_every_call_receives_typed_turns(tmp_path):\n+    \"\"\"History arrives as chat turns rather than one interpolated blob.\"\"\"\n+    harness, calls = _pge_harness(tmp_path)\n+    harness.run(\"build a small thing\")\n+\n+    for call in calls:\n+        assert isinstance(call[\"messages\"], list)\n+        for message in call[\"messages\"]:\n+            assert isinstance(message, dict)\n+            assert message[\"role\"] in (\"user\", \"assistant\")\n+            assert isinstance(message[\"content\"], str)\n+\n+\n+def test_the_planner_reads_the_user_task_as_a_turn(tmp_path):\n+    \"\"\"The task reaches the planner from the conversation, not the prompt.\"\"\"\n+    harness, calls = _pge_harness(tmp_path)\n+    harness.run(\"a very distinctive task about tungsten\")\n+\n+    first = _pge_for(calls, \"Planner\")[0]\n+    turns = \"\\n\".join(m[\"content\"] for m in first[\"messages\"])\n+\n+    assert \"a very distinctive task about tungsten\" in turns\n+    assert \"a very distinctive task about tungsten\" not in str(\n+        first[\"task\"]\n+    )\n+\n+\n+def test_the_generator_reads_the_plan_as_a_turn(tmp_path):\n+    \"\"\"The plan is attributed to the Planner instead of pasted anonymously.\"\"\"\n+    harness, calls = _pge_harness(tmp_path)\n+    harness.run(\"build a small thing\")\n+\n+    plan = _pge_for(calls, \"Planner\")[0][\"answer\"]\n+    generator = _pge_for(calls, \"Generator\")[0]\n+    turns = \"\\n\".join(m[\"content\"] for m in generator[\"messages\"])\n+\n+    assert f\"Planner: {plan}\" in turns\n+    assert plan not in str(generator[\"task\"])\n+\n+\n+def test_the_evaluator_reads_the_generator_output_as_a_turn(tmp_path):\n+    \"\"\"The evaluator scores a turn it can attribute to the generator.\"\"\"\n+    harness, calls = _pge_harness(tmp_path)\n+    harness.run(\"build a small thing\")\n+\n+    generator_answers = [\n+        c[\"answer\"] for c in _pge_for(calls, \"Generator\")\n+    ]\n+    evaluator_turns = \"\\n\".join(\n+        m[\"content\"]\n+        for c in _pge_for(calls, \"Evaluator\")\n+        for m in c[\"messages\"]\n+    )\n+\n+    assert any(\n+        answer in evaluator_turns for answer in generator_answers\n+    )\n+\n+\n+def test_an_agent_sees_its_own_prior_output_as_assistant(tmp_path):\n+    \"\"\"An agent's own output must not come back labelled as the user's.\"\"\"\n+    harness, calls = _pge_harness(tmp_path)",
+        "comment_created_at": "2026-10-04T03:22:37+00:00",
+        "comment_author": "kyegomez",
+        "comment_body": "**\ud83d\udd38 minor: test_every_call_receives_typed_turns passes vacuously on empty message lists**\n\nThe loop bodies are skipped when `call[\"messages\"]` is empty, so the test asserts nothing if `messages_for` returns `[]` for every agent \u2014 which the PR description confirms (it passes on the clean base). Add `assert call[\"messages\"], call[\"agent\"]` inside the outer loop so a regression that drops the turns is actually caught.\n\n```suggestion\n    for call in calls:\n        assert isinstance(call[\"messages\"], list)\n        assert call[\"messages\"], f\"{call['agent']} got no turns\"\n        for message in call[\"messages\"]:\n```",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "4175971341",
+    "pr_number": 2207,
+    "pr_file": "swarms/structs/llm_council.py",
+    "created_at": "2026-10-04T03:22:26+00:00",
+    "commented_code": "f\"[{self.name}] Chairman synthesizing the final answer\"\n             )\n \n-        synthesis_prompt = get_synthesis_prompt(\n-            task, original_responses, evaluations, id_to_member\n-        )\n+        synthesis_prompt = get_synthesis_prompt(task, id_to_member)\n \n-        final_response = self.chairman.run(task=synthesis_prompt)\n+        final_response = self.chairman.run(\n+            task=synthesis_prompt,",
+    "repo_full_name": "kyegomez/swarms",
+    "discussion_comments": [
+      {
+        "comment_id": "4175971341",
+        "repo_full_name": "kyegomez/swarms",
+        "pr_number": 2207,
+        "pr_file": "swarms/structs/llm_council.py",
+        "discussion_id": "4175971341",
+        "commented_code": "@@ -273,11 +274,14 @@ def run(self, task: str):\n                 f\"[{self.name}] Chairman synthesizing the final answer\"\n             )\n \n-        synthesis_prompt = get_synthesis_prompt(\n-            task, original_responses, evaluations, id_to_member\n-        )\n+        synthesis_prompt = get_synthesis_prompt(task, id_to_member)\n \n-        final_response = self.chairman.run(task=synthesis_prompt)\n+        final_response = self.chairman.run(\n+            task=synthesis_prompt,",
+        "comment_created_at": "2026-10-04T03:22:26+00:00",
+        "comment_author": "kyegomez",
+        "comment_body": "**\ud83d\udd38 minor: Whole conversation is forwarded; no test asserts what is excluded**\n\n`messages_for(self.chairman.agent_name, self.conversation)` is given the entire conversation object. `self.conversation` also contains the original user task row and may contain system/metadata rows depending on how `Conversation` is populated earlier in `run()` (not visible in this diff). If `messages_for` does not filter those, the Chairman now receives the raw user task twice \u2014 once as a history turn and once as the appended synthesis task \u2014 which is harmless but wasteful, and any non-user/non-assistant rows could produce an invalid message list for strict providers. The new tests only assert presence of expected turns and that roles are user/assistant; none assert the absence of unexpected rows. Worth a quick check of `messages_for`'s filtering behaviour and an assertion on the exact expected message count.",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "3906391483",
+    "pr_number": 2124,
+    "pr_file": "tests/structs/test_moa.py",
+    "created_at": "2026-09-01T17:04:39+00:00",
+    "commented_code": "\"These are the agents in your team\"\n             not in message[\"content\"]\n         )\n+\n+\n+def test_aggregator_can_tell_which_layer_produced_each_answer():\n+    \"\"\"With layers > 1 each contribution carries the round that produced it.\"\"\"\n+    agents, _ = _recording_agents([\"W1\", \"W2\"])\n+    aggregator, agg_calls = _recording_agents([\"Agg\"])\n+\n+    MixtureOfAgents(\n+        agents=agents,\n+        aggregator_agent=aggregator[0],\n+        layers=3,\n+    ).run(\"Question?\")\n+\n+    turns = agg_calls[0][\"messages\"] + [\n+        {\"role\": \"user\", \"content\": agg_calls[0][\"task\"]}\n+    ]",
+    "repo_full_name": "kyegomez/swarms",
+    "discussion_comments": [
+      {
+        "comment_id": "3906492499",
+        "repo_full_name": "kyegomez/swarms",
+        "pr_number": 2124,
+        "pr_file": "tests/structs/test_moa.py",
+        "discussion_id": "3906391483",
+        "commented_code": "@@ -484,3 +485,25 @@ def test_team_roster_does_not_reach_aggregator_as_user_prose():\n             \"These are the agents in your team\"\n             not in message[\"content\"]\n         )\n+\n+\n+def test_aggregator_can_tell_which_layer_produced_each_answer():\n+    \"\"\"With layers > 1 each contribution carries the round that produced it.\"\"\"\n+    agents, _ = _recording_agents([\"W1\", \"W2\"])\n+    aggregator, agg_calls = _recording_agents([\"Agg\"])\n+\n+    MixtureOfAgents(\n+        agents=agents,\n+        aggregator_agent=aggregator[0],\n+        layers=3,\n+    ).run(\"Question?\")\n+\n+    turns = agg_calls[0][\"messages\"] + [\n+        {\"role\": \"user\", \"content\": agg_calls[0][\"task\"]}\n+    ]",
+        "comment_created_at": "2026-09-01T17:04:39+00:00",
+        "comment_author": "ayaangazali",
+        "comment_body": "Fair, and fixed: `assert agg_calls, \"aggregator was never invoked\"` now runs before the index, so a regression in the aggregator call reports that rather than an `IndexError` from the next line.",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "3906391533",
+    "pr_number": 2124,
+    "pr_file": "tests/structs/test_moa.py",
+    "created_at": "2026-09-01T17:04:40+00:00",
+    "commented_code": "contents = [m[\"content\"] for m in turns]\n     for worker in (\"W1\", \"W2\"):\n         assert any(\n-            text.startswith(f\"{worker}: \") for text in contents\n+            text.startswith(worker) and \": \" in text\n+            for text in contents",
+    "repo_full_name": "kyegomez/swarms",
+    "discussion_comments": [
+      {
+        "comment_id": "3906492701",
+        "repo_full_name": "kyegomez/swarms",
+        "pr_number": 2124,
+        "pr_file": "tests/structs/test_moa.py",
+        "discussion_id": "3906391533",
+        "commented_code": "@@ -449,7 +449,8 @@ def test_aggregator_receives_typed_turns_per_worker():\n     contents = [m[\"content\"] for m in turns]\n     for worker in (\"W1\", \"W2\"):\n         assert any(\n-            text.startswith(f\"{worker}: \") for text in contents\n+            text.startswith(worker) and \": \" in text\n+            for text in contents",
+        "comment_created_at": "2026-09-01T17:04:40+00:00",
+        "comment_author": "ayaangazali",
+        "comment_body": "Agreed \u2014 I widened it too far. `startswith(worker) and \": \" in text` would accept `\"W1 said something: unrelated\"`, which is not the labelling contract.\n\nIt now pins the actual shape, accepting the label with or without the layer suffix:\n\n```python\nassert any(\n    re.match(rf\"^{worker}(?: \\(layer \\d+/\\d+\\))?: \", text)\n    for text in contents\n)\n```\n\nSo `\"W1: ...\"` and `\"W1 (layer 2/3): ...\"` both pass, and text that merely mentions the worker does not. Verified against master (which emits the bare form) and this branch (which emits the layer form) \u2014 the file passes on both.",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "3906426478",
+    "pr_number": 2125,
+    "pr_file": "tests/structs/test_round_robin_swarm.py",
+    "created_at": "2026-09-01T17:04:23+00:00",
+    "commented_code": "result = round_robin_swarm.run(task)\n     assert result == task\n     assert round_robin_swarm.index == 0\n+\n+\n+def test_prior_turns_are_typed_not_flattened_into_the_task():\n+    \"\"\"Each agent receives the shared history as chat turns, not one user blob.\"\"\"\n+\n+    class _Memory:\n+        def __init__(self):\n+            self.last = \"\"\n+\n+        def get_final_message_content(self):\n+            return self.last\n+\n+    class _RecordingAgent:\n+        def __init__(self, name):\n+            self.agent_name = name\n+            self.short_memory = _Memory()\n+            self.calls = []\n+\n+        def run(self, task=None, messages=None, **kwargs):\n+            self.calls.append(\n+                {\"task\": str(task), \"messages\": messages}\n+            )\n+            self.short_memory.last = f\"{self.agent_name}-out\"\n+            return f\"{self.agent_name}-out\"\n+\n+    first = _RecordingAgent(\"A\")\n+    second = _RecordingAgent(\"B\")\n+\n+    RoundRobinSwarm(agents=[first, second], max_loops=2).run(\n+        \"original task\"\n+    )\n+\n+    last = second.calls[-1]\n+    assert (\n+        \"A-out\" not in last[\"task\"]\n+    ), f\"transcript flattened into the task: {last['task']}\"\n+    assert last[\"messages\"], \"no typed turns passed\"\n+    assert {m[\"role\"] for m in last[\"messages\"]} <= {\n+        \"user\",\n+        \"assistant\",\n+    }",
+    "repo_full_name": "kyegomez/swarms",
+    "discussion_comments": [
+      {
+        "comment_id": "3906490496",
+        "repo_full_name": "kyegomez/swarms",
+        "pr_number": 2125,
+        "pr_file": "tests/structs/test_round_robin_swarm.py",
+        "discussion_id": "3906426478",
+        "commented_code": "@@ -21,3 +21,44 @@ def test_run(round_robin_swarm):\n     result = round_robin_swarm.run(task)\n     assert result == task\n     assert round_robin_swarm.index == 0\n+\n+\n+def test_prior_turns_are_typed_not_flattened_into_the_task():\n+    \"\"\"Each agent receives the shared history as chat turns, not one user blob.\"\"\"\n+\n+    class _Memory:\n+        def __init__(self):\n+            self.last = \"\"\n+\n+        def get_final_message_content(self):\n+            return self.last\n+\n+    class _RecordingAgent:\n+        def __init__(self, name):\n+            self.agent_name = name\n+            self.short_memory = _Memory()\n+            self.calls = []\n+\n+        def run(self, task=None, messages=None, **kwargs):\n+            self.calls.append(\n+                {\"task\": str(task), \"messages\": messages}\n+            )\n+            self.short_memory.last = f\"{self.agent_name}-out\"\n+            return f\"{self.agent_name}-out\"\n+\n+    first = _RecordingAgent(\"A\")\n+    second = _RecordingAgent(\"B\")\n+\n+    RoundRobinSwarm(agents=[first, second], max_loops=2).run(\n+        \"original task\"\n+    )\n+\n+    last = second.calls[-1]\n+    assert (\n+        \"A-out\" not in last[\"task\"]\n+    ), f\"transcript flattened into the task: {last['task']}\"\n+    assert last[\"messages\"], \"no typed turns passed\"\n+    assert {m[\"role\"] for m in last[\"messages\"]} <= {\n+        \"user\",\n+        \"assistant\",\n+    }",
+        "comment_created_at": "2026-09-01T17:04:23+00:00",
+        "comment_author": "ayaangazali",
+        "comment_body": "Agreed \u2014 and this is the assertion that should have caught the bug in the other thread, so it was doubly worth raising.\n\nThe test asserted only that `messages` was non-empty and that the roles were typed, both of which stayed true while the newest turn was being dropped. It now asserts the content directly:\n\n```python\ncontents = [m[\"content\"] for m in last[\"messages\"]]\nassert any(\"A-out\" in text for text in contents)        # prior speaker present\nassert any(\"original task\" in text for text in contents) # original task present\n```\n\nI also added `assert second.calls, \"second agent never ran\"` before indexing `calls[-1]`, for the same reason you raise on #2124.\n\nVerified it still fails on master (which flattens into the task) and passes here.",
+        "pr_file_module": null
+      }
+    ]
+  },
+  {
+    "discussion_id": "4067997976",
+    "pr_number": 2322,
+    "pr_file": "tests/structs/test_heavy_swarm.py",
+    "created_at": "2026-09-22T02:28:31+00:00",
+    "commented_code": "assert len(result) > 100\n \n \n+class TestParseToolCallsProviderShapes:\n+    \"\"\"_parse_tool_calls went through the shared unwrap, so every shape parses.\"\"\"\n+\n+    QUESTIONS = {\"research_question\": \"What happened?\"}\n+\n+    def _arguments(self):\n+        return json.dumps(self.QUESTIONS)\n+\n+    def test_dict_shaped_tool_call_parses(self):",
+    "repo_full_name": "kyegomez/swarms",
+    "discussion_comments": [
+      {
+        "comment_id": "4067997976",
+        "repo_full_name": "kyegomez/swarms",
+        "pr_number": 2322,
+        "pr_file": "tests/structs/test_heavy_swarm.py",
+        "discussion_id": "4067997976",
+        "commented_code": "@@ -866,5 +868,49 @@ def test_grok_heavy_run_with_dashboard(self):\n         assert len(result) > 100\n \n \n+class TestParseToolCallsProviderShapes:\n+    \"\"\"_parse_tool_calls went through the shared unwrap, so every shape parses.\"\"\"\n+\n+    QUESTIONS = {\"research_question\": \"What happened?\"}\n+\n+    def _arguments(self):\n+        return json.dumps(self.QUESTIONS)\n+\n+    def test_dict_shaped_tool_call_parses(self):",
+        "comment_created_at": "2026-09-22T02:28:31+00:00",
+        "comment_author": "kyegomez",
+        "comment_body": "The naming asymmetry here is doing honest work, and I read it as you already knowing about the identity gap: this test asserts only the payload, while `test_object_shaped_tool_call_parses_with_its_identity` asserts `tool_call_id` and `function_name`.\n\nIf the gap is deliberate, please say so in a comment on the test so the next reader does not have to infer it from a test name. If it is not deliberate, see the note on `heavy_swarm.py:1282`.",
+        "pr_file_module": null
+      },
+      {
+        "comment_id": "4125832332",
+        "repo_full_name": "kyegomez/swarms",
+        "pr_number": 2322,
+        "pr_file": "tests/structs/test_heavy_swarm.py",
+        "discussion_id": "4067997976",
+        "commented_code": "@@ -866,5 +868,49 @@ def test_grok_heavy_run_with_dashboard(self):\n         assert len(result) > 100\n \n \n+class TestParseToolCallsProviderShapes:\n+    \"\"\"_parse_tool_calls went through the shared unwrap, so every shape parses.\"\"\"\n+\n+    QUESTIONS = {\"research_question\": \"What happened?\"}\n+\n+    def _arguments(self):\n+        return json.dumps(self.QUESTIONS)\n+\n+    def test_dict_shaped_tool_call_parses(self):",
+        "comment_created_at": "2026-09-28T18:46:53+00:00",
+        "comment_author": "ayaangazali",
+        "comment_body": "It was not deliberate, it was the gap you flagged on `heavy_swarm.py`. With 2823000f both tests assert `tool_call_id` and `function_name`, and 04080c8b renames the dict test to `test_dict_shaped_tool_call_parses_with_its_identity` so the pair reads symmetrically. No comment needed now that nothing is being left out.",
+        "pr_file_module": null
+      }
+    ]
+  }
+]

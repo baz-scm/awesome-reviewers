@@ -1,7 +1,8 @@
 # Awesome Reviewers — repository guidelines
 
-**Retired.** `deploy.yml` now publishes only `redirect/`, which sends every path to baz.ai. The Jekyll
-site described below is no longer built.
+**Retired.** GitHub Pages builds from `main` and publishes only `index.html`, `404.html` and `CNAME`, which
+send every path to baz.ai. Keep `CNAME` in the root: removing it detaches the domain. The site described
+below is no longer built.
 
 ## What this project is
 

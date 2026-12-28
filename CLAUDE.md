@@ -1,5 +1,8 @@
 # Awesome Reviewers — repository guidelines
 
+**Retired.** `deploy.yml` now publishes only `redirect/`, which sends every path to baz.ai. The Jekyll
+site described below is no longer built.
+
 ## What this project is
 
 A directory of review and verification techniques, browsable in one place. Two kinds of first-party
